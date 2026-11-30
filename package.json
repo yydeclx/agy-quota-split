@@ -1,0 +1,21 @@
+{
+  "name": "agy-quota-split",
+  "version": "1.4.2",
+  "private": true,
+  "description": "Antigravity-only local quota dashboard. Requires Agy PowerTools for quota data; usage attribution is estimated.",
+  "license": "MIT",
+  "homepage": "https://github.com/yydeclx/agy-quota-split#readme",
+  "repository": { "type": "git", "url": "https://github.com/yydeclx/agy-quota-split.git" },
+  "engines": { "node": ">=22.13.0" },
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-ui.mjs",
+    "sync": "npm run build && node scripts/sync-panels.mjs",
+    "test": "node --test scripts/test-bar-math.mjs scripts/test-quota-snapshots.mjs scripts/test-reliability.mjs && node scripts/test-native-errors.mjs",
+    "demo": "node scripts/build-demo.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "esbuild": "^0.28.2"
+  }
+}

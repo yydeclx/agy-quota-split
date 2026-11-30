@@ -1,0 +1,12 @@
+{
+  "name": "agy-quota-split",
+  "displayName": "拼车额度",
+  "version": "1.4.2",
+  "description": "Antigravity 专用的本地多账号额度看板，依赖 Agy PowerTools 提供额度数据。查看周额度与 5 小时窗口、消耗归因估算、历史账单和续费备注，支持侧边栏与右上角浮层。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开拼车额度面板",
+    "查看我当前账号的 5 小时和周额度里本人用了多少",
+    "对比一下我几个拼车账号里谁在耗额度"
+  ]
+}

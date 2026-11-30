@@ -1,0 +1,140 @@
+import { readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { createHash, randomBytes } from 'node:crypto';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { discoverTargets, connectCdp } from './native-cdp.mjs';
+import { buildQuotaReport, setAccountMeta, defaultLedgerDataDir } from './engine.mjs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+export const VERSION = '1.4.2';
+const sourceStamp = () => ['src/native-ui.mjs', 'dist/app.html', 'assets/logo-toolbar.svg'].map(file => statSync(join(root, file)).mtimeMs).join(':');
+export function nativeTool(method, args, ledgerDir) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid arguments');
+  if (method === 'set_account_meta') {
+    if (typeof args.email !== 'string' || !args.email.trim() || args.email.length>320) throw new Error('Invalid account');
+    if (args.alias !== undefined && (typeof args.alias !== 'string' || args.alias.length>200)) throw new Error('Invalid alias');
+    const result=setAccountMeta({ email:args.email, alias:args.alias, monthlyFee:args.monthlyFee, renewDate:args.renewDate, ledgerDir });
+    if(result?.ok===false)throw new Error(typeof result.error==='string' && result.error ? result.error : 'Failed to save account metadata');
+  } else if (method !== 'refresh_quota_snapshot') throw new Error('Unsupported quota action');
+  return { structuredContent: buildQuotaReport({ ledgerDir }) };
+}
+
+export function startNativeIntegration({ ledgerDir=defaultLedgerDataDir(), temporary=false }={}) {
+  const connections=new Map();
+  const mutexPath=`\\\\.\\pipe\\agy-quota-split-${createHash('sha256').update(ledgerDir.toLowerCase()).digest('hex').slice(0,16)}`;
+  let mutex=null, owner=false, inFlight=null, stopped=false, everConnected=false, lastSeen=Date.now(), lastStatus='';
+  function status(state, message='') {
+    const stamp=JSON.stringify({state,message,connections:connections.size});
+    if(stamp===lastStatus)return;lastStatus=stamp;
+    try {mkdirSync(ledgerDir,{recursive:true});writeFileSync(join(ledgerDir,'native-status.json'),JSON.stringify({version:VERSION,pid:process.pid,updatedAt:new Date().toISOString(),state,message,connections:connections.size},null,2));}catch{}
+  }
+  async function attach(target) {
+    const client=await connectCdp(target.webSocketDebuggerUrl);
+    let entry, nonce, bindingAttempted=false, evaluationAttempted=false;
+    try {
+      nonce=randomBytes(24).toString('hex');
+      const contexts=new Set();
+      const template=readFileSync(join(root,'src','native-ui.mjs'),'utf8');
+      const html=readFileSync(join(root,'dist','app.html'),'utf8');
+      const revision=createHash('sha256').update(template).update(html).digest('hex').slice(0,16);
+      let initialReport=null;
+      try{initialReport=buildQuotaReport({ledgerDir});}catch{}
+      const source=template.replace('__QUOTA_SPLIT_CONFIG__',()=>JSON.stringify({version:VERSION,revision,nonce,html,initialReport,logo:readFileSync(join(root,'assets','logo-toolbar.svg'),'utf8')}));
+      entry={client,source,stamp:sourceStamp(),scriptId:null};
+      client.onEvent(event=>{
+        if(event.method==='Runtime.executionContextCreated') {
+          const ctx=event.params.context;
+          if(ctx.auxData?.isDefault && ctx.origin===new URL(target.url).origin)contexts.add(ctx.id);
+        }
+        if(event.method==='Runtime.executionContextDestroyed')contexts.delete(event.params.executionContextId);
+        if(event.method==='Runtime.executionContextsCleared')contexts.clear();
+        if(event.method!=='Runtime.bindingCalled' || event.params.name!=='__quotaSplitRequest' || !contexts.has(event.params.executionContextId))return;
+        const {payload,executionContextId}=event.params;
+        if(typeof payload!=='string' || payload.length>8192)return;
+        let request;try{request=JSON.parse(payload);}catch{return;}
+        if(request.nonce!==nonce || typeof request.id!=='string' || request.id.length>100)return;
+        let reply;
+        try{reply={id:request.id,result:nativeTool(request.method,request.args,ledgerDir)};}
+        catch(error){reply={id:request.id,error:error.message};}
+        void client.evaluate(`window.__quotaSplitNative?.reply(${JSON.stringify(reply)})`,executionContextId).catch(()=>{});
+      });
+      await client.send('Runtime.enable');await client.send('Page.enable');
+      bindingAttempted=true;
+      await client.send('Runtime.addBinding',{name:'__quotaSplitRequest'});
+      entry.scriptId=(await client.send('Page.addScriptToEvaluateOnNewDocument',{source})).identifier;
+      evaluationAttempted=true;
+      await client.evaluate(source);return entry;
+    } catch(error){
+      // Roll back each installed resource independently, including partial evaluation.
+      try {
+        if(entry?.scriptId)await client.send('Page.removeScriptToEvaluateOnNewDocument',{identifier:entry.scriptId}).catch(()=>{});
+        if(evaluationAttempted)await client.evaluate(`if(window.__quotaSplitNative?.nonce===${JSON.stringify(nonce)})window.__quotaSplitNative.dispose()`).catch(()=>{});
+        if(bindingAttempted)await client.send('Runtime.removeBinding',{name:'__quotaSplitRequest'}).catch(()=>{});
+      } finally {client.close();}
+      throw error;
+    }
+  }
+  function poll() {
+    if(inFlight || stopped || !owner)return inFlight || Promise.resolve();
+    inFlight=runPoll().finally(()=>{inFlight=null;});
+    return inFlight;
+  }
+  async function runPoll() {
+    const errors=[];
+    try {
+      const targets=await discoverTargets();const ids=new Set(targets.map(t=>t.id));
+      if(stopped)return;
+      for(const [id,entry] of connections)if(!ids.has(id)||!entry.client.connected){entry.client.close();connections.delete(id);}
+      for(const target of targets){
+        if(stopped)break;
+        try {
+          const previous=connections.get(target.id);
+          if(previous && previous.stamp!==sourceStamp()) {
+            if(await previous.client.evaluate('window.__quotaSplitNative?.editing===true'))continue;
+            if(previous.scriptId)await previous.client.send('Page.removeScriptToEvaluateOnNewDocument',{identifier:previous.scriptId});
+            previous.client.close();connections.delete(target.id);
+          }
+          if(!connections.has(target.id))connections.set(target.id,await attach(target));
+          else {
+            const entry=connections.get(target.id);
+            const mounted=await entry.client.evaluate(`Boolean(window.__quotaSplitNative?.version===${JSON.stringify(VERSION)})`);
+            if(!mounted)await entry.client.evaluate(entry.source);
+          }
+        } catch(error) {
+          // A failed preflight must not force a reconnect over an active edit form.
+          const entry=connections.get(target.id);
+          if(entry && !entry.client.connected){entry.client.close();connections.delete(target.id);}
+          errors.push(`${target.id}: ${error.message}`);
+        }
+      }
+    } catch(error) {errors.push(error.message);}
+    if(connections.size){everConnected=true;lastSeen=Date.now();}
+    status(connections.size?'connected':'waiting',errors.join('; '));
+    if(temporary && everConnected && Date.now()-lastSeen>60000)setImmediate(()=>void stop().finally(()=>process.exit(0)));
+  }
+  function acquire() {
+    if(stopped||owner||mutex)return;
+    mutex=createServer(socket=>socket.end());
+    mutex.once('error',error=>{mutex=null;if(error.code!=='EADDRINUSE')console.error('[quota native]',error.message);});
+    mutex.listen(mutexPath,()=>{if(stopped){mutex.close();return;}owner=true;void poll();});
+    mutex.unref();
+  }
+  const timer=setInterval(()=>{if(owner)void poll();else acquire();},4000);
+  if(!temporary)timer.unref();
+  acquire();
+  async function stop() {
+    if(stopped)return;stopped=true;clearInterval(timer);
+    await inFlight;
+    await Promise.allSettled([...connections.values()].map(async entry=>{
+      try {if(entry.scriptId)await entry.client.send('Page.removeScriptToEvaluateOnNewDocument',{identifier:entry.scriptId});await entry.client.evaluate('window.__quotaSplitNative?.dispose()');await entry.client.send('Runtime.removeBinding',{name:'__quotaSplitRequest'});}finally{entry.client.close();}
+    }));
+    connections.clear();if(owner){status('stopped');mutex?.close();owner=false;}
+  }
+  return {stop};
+}
+
+if(process.argv[1] && fileURLToPath(import.meta.url)===process.argv[1]) {
+  const integration=startNativeIntegration({temporary:true});
+  for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>void integration.stop().finally(()=>process.exit(0)));
+}
