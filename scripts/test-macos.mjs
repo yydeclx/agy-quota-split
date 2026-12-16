@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -20,7 +20,7 @@ const json = path => JSON.parse(readFileSync(path, 'utf8'));
 function save(path, data) { writeFileSync(path, JSON.stringify(data)); }
 
 function fixture(t) {
-  const temp = mkdtempSync(join(tmpdir(), 'quota-macos-'));
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), 'quota-macos-')));
   t.after(() => rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
   const home = join(temp, '本机 User');
   const config = join(home, '.gemini', 'config');
@@ -117,6 +117,22 @@ test('A concurrent config edit rolls back the code swap and keeps the newer sett
   finally { mock.mock.restore(); syncBuiltinESMExports(); }
   assert.equal(readFileSync(join(f.root,'original.txt'),'utf8'),'original');
   assert.deepEqual(json(f.settings),{ ...config, changedByHost:true });
+});
+
+for (const when of ['before claim','at publish']) test('Mac preserves other configuration writes ' + when, t => {
+  const f = fixture(t);
+  const edited = { changedByHost:when, plugins:{ 'agy-powertools':{enabled:false} } };
+  const op = when === 'before claim' ? 'renameSync' : 'linkSync';
+  const original = fs[op];
+  const mock = t.mock.method(fs,op,(from,to)=>{
+    if (from===f.settings || to===f.settings) save(f.settings,edited);
+    original(from,to);
+  });
+  syncBuiltinESMExports();
+  try { assert.throws(()=>installMac(f),/配置已变更/); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual(json(f.settings),edited);
+  assert.equal(existsSync(f.root),false);
 });
 
 test('First install with no config or PowerTools is visible as pending, without writing samples', t => {

@@ -1,5 +1,6 @@
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+  constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
+  realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -56,6 +57,27 @@ function settings(file) {
   return { raw, config };
 }
 
+// Claim the actual file, then check it again. A writer may have replaced it
+// after the last read. linkSync publishes a fully flushed file only if the
+// destination is still absent, unlike renameSync which overwrites a new writer.
+function enablePlugin(file, raw, staged, backupDir) {
+  const previous = raw === null ? null : join(backupDir, 'config.json');
+  if (previous) renameSync(file, previous);
+  try {
+    if (previous && settings(previous).raw !== raw) throw new Error('安装过程中配置已变更，请重试');
+    linkSync(staged, file);
+  } catch (error) {
+    if (previous) {
+      try { copyFileSync(previous, file, constants.COPYFILE_EXCL); }
+      catch (restore) {
+        if (restore.code !== 'EEXIST') throw new Error('无法恢复配置，原文件保存在 ' + previous, {cause:restore});
+      }
+    }
+    if (error.code === 'EEXIST') throw new Error('安装过程中配置已变更，已保留新配置，请重试');
+    throw error;
+  }
+}
+
 // Keep backups and staging outside plugins/ so Antigravity never loads two copies.
 export function installMac({ home = homedir(), source = sourceRoot, nodePath = process.execPath } = {}) {
   home = realpathSync(home);
@@ -87,7 +109,6 @@ export function installMac({ home = homedir(), source = sourceRoot, nodePath = p
       if (existing || (raw !== null && update)) {
         mkdirSync(p.backups, privateDir);
         backupDir = mkdtempSync(join(p.backups, 'previous-'));
-        if (raw !== null && update) writeFileSync(join(backupDir,'config.json'),raw,{flag:'wx',mode:0o600,flush:true});
       }
       if (existing) {
         backup = join(backupDir, name);
@@ -100,7 +121,7 @@ export function installMac({ home = homedir(), source = sourceRoot, nodePath = p
         swapped = true;
         validatePaths();
         if (settings(p.settings).raw !== raw) throw new Error('安装过程中配置已变更，请退出 Antigravity 后重试');
-        if (update) renameSync(stagedSettings, p.settings);
+        if (update) enablePlugin(p.settings, raw, stagedSettings, backupDir);
       } catch (error) {
         if (swapped) renameSync(p.target, staged);
         if (backup) renameSync(backup, p.target);
@@ -164,6 +185,7 @@ function main(args) {
     // agy-node can itself be named Antigravity, so exclude this process.
     const desktop = spawnSync('/usr/bin/pgrep', ['-x','-U',String(process.getuid()),'Antigravity'],
       { encoding:'utf8', timeout:2000 });
+    if (![0,1].includes(desktop.status)) throw new Error('无法确认 Antigravity 是否已退出，请稍后重试。');
     if (desktop.status === 0 && desktop.stdout.trim().split(/\s+/).some(pid => Number(pid) !== process.pid)) {
       throw new Error('请先保存工作并按 ⌘Q 完全退出 Antigravity，再运行 Install.command。');
     }
