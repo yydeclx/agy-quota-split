@@ -1,4 +1,5 @@
 import { App } from '@modelcontextprotocol/ext-apps';
+import manifest from '../plugin.json' with { type: 'json' };
 import { createNativeTransport } from './native-transport.mjs';
 import { applyPanelTheme } from './panel-theme.mjs';
 import { quotaBreakdown } from './quota-breakdown.mjs';
@@ -15,14 +16,16 @@ const state = {
   editingMeta: false,
   metaDraft: null,
   historyOpen: false,
+  segmentsOpen: false,
   overviewExtraOpen: false,
   overviewAccountsOpen: false,
   loading: false,
   error: ''
 };
+let resetBarHtml = '';
 
 function fmtTokens(n) {
-  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0';
+  if (!Number.isFinite(n) || n < 0) return '未知 Token';
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(0)}k`;
@@ -38,11 +41,11 @@ function fmtTime(ms, withDate = false) {
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${hm}`;
 }
 
-function fmtResetCountdown(resetTimeMs, nowMs = Date.now()) {
+function fmtResetCountdown(resetTimeMs, nowMs = Date.now(), estimated = false) {
   if (!Number.isFinite(resetTimeMs) || resetTimeMs <= 0) return '重置时间尚未提供';
   const remainingMs = resetTimeMs - nowMs;
   if (remainingMs <= 0) return '已到重置时间';
-  const minutes = Math.max(1, Math.floor(remainingMs / 60_000));
+  const minutes = Math.max(1, estimated ? Math.ceil(remainingMs / 60_000) : Math.floor(remainingMs / 60_000));
   const days = Math.floor(minutes / 1440);
   const hours = Math.floor((minutes % 1440) / 60);
   return days > 0
@@ -50,10 +53,17 @@ function fmtResetCountdown(resetTimeMs, nowMs = Date.now()) {
     : `${hours}小时${minutes % 60}分后重置`;
 }
 
+function renderWeeklyCountdown(at, estimated = false) {
+  if (!Number.isFinite(at) || at <= 0) return '<span class="ov-reset">重置时间尚未提供</span>';
+  const title = estimated ? `按确认时刻估算 · 预计重置 ${fmtTime(at, true)}，以实际采样为准` : `周额度重置 ${fmtTime(at, true)}（本地时间）`;
+  return `<time class="ov-reset num" datetime="${new Date(at).toISOString()}" title="${esc(title)}" ${estimated ? 'data-estimated-reset' : ''}>${estimated ? '预计 ' : ''}${fmtResetCountdown(at, Date.now(), estimated)}</time>`;
+}
+
 function updateResetCountdowns() {
   const nowMs = Date.now();
   document.querySelectorAll('time.ov-reset').forEach(el => {
-    el.textContent = fmtResetCountdown(Date.parse(el.dateTime), nowMs);
+    const estimated = el.hasAttribute('data-estimated-reset');
+    el.textContent = (estimated ? '预计 ' : '') + fmtResetCountdown(Date.parse(el.dateTime), nowMs, estimated);
   });
 }
 
@@ -113,12 +123,110 @@ function calcWeeklyPace(item, nowMs) {
 function quotaStatus(item) {
   const sampledAt = item.sampledAtMs || item.lastAtMs;
   const stale = !Number.isFinite(sampledAt) || sampledAt <= 0 || Date.now() - sampledAt > 15 * 60 * 1000;
-  const title = `最近采样：${fmtTime(sampledAt, true)}；填色表示已用，空白表示剩余。蓝色按本机活动归因，橙色按空窗或并发模型估算，斜纹为未归因；多人同时使用无法精确拆分。`;
+  const title = `最近采样：${fmtTime(sampledAt, true)}`;
   return { stale, title };
 }
 
-function barAttributes(item, parts) {
-  return `role="meter" aria-label="额度已用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${(parts.used * 100).toFixed(2)}" title="${esc(quotaStatus(item).title)}"`;
+const fractionIsValid = value => Number.isFinite(value) && value >= 0 && value <= 1;
+
+function percent(fraction, decimals = 1, consumption = false) {
+  if (!fractionIsValid(fraction)) return '—';
+  const amount = (fraction * 100).toFixed(decimals);
+  if (fraction > 0 && Number(amount) === 0) return `<${(10 ** -decimals).toFixed(decimals)}%`;
+  return `${consumption && fraction > 0 ? '-' : ''}${amount}%`;
+}
+
+const usageText = (fraction, decimals) => percent(fraction, decimals, true);
+const attributionFields = [
+  { tone: 'self', label: '本人消耗', title: '本机根据使用记录和额度变化估算的本人消耗' },
+  { tone: 'concurrent', label: '并发他人', title: '本机使用期间，估算由他人同时消耗的额度' },
+  { tone: 'other', label: '空窗他人', title: '额度下降时本机未观测到使用，可能来自其他设备' }
+];
+
+function quotaView(item) {
+  if (!fractionIsValid(item?.remainingFraction)) return null;
+  const noSamples = item.snapshotOnly || item.sampleCount === 0;
+  const read = value => !noSamples && fractionIsValid(value) ? value : null;
+  const self = read(item.selfFraction);
+  const other = read(item.otherFraction);
+  const concurrent = read(item.concurrentSplitOther);
+  let idle = read(item.idleOtherFraction);
+  // Older reports kept the concurrent part and the total, but no idle field.
+  // A total alone (or an explicitly missing split) cannot identify either part.
+  if (!Object.hasOwn(item, 'idleOtherFraction') && other != null && concurrent != null && other >= concurrent) {
+    idle = other - concurrent;
+  }
+  const split = (concurrent ?? 0) + (idle ?? 0);
+  const parts = quotaBreakdown({ ...item, selfFraction: self, otherFraction: other ?? split });
+  const splitScale = split > 0 ? Math.min(parts.scale, parts.other / split) : parts.scale;
+  const unsplit = parts.other - split * splitScale;
+  const gap = Math.min(parts.used, parts.untracked + unsplit);
+  const untracked = gap > 1e-12 ? gap : 0;
+  const incomplete = untracked > 0 || item.cycleLocalRequests === null || item.cycleLocalTokens === null;
+  const scaled = (value, scale) => {
+    if (value == null || (value > 0 && !scale)) return null;
+    const fraction = value * scale;
+    return fraction > 1e-12 ? fraction : incomplete ? null : 0;
+  };
+  const values = [scaled(self, parts.scale), scaled(concurrent, splitScale), scaled(idle, splitScale)];
+  const metrics = attributionFields.map((field, index) => ({ ...field, fraction: values[index] }));
+  const reasons = [];
+  if (parts.initial > 1e-12) reasons.push('追踪前已消耗');
+  if (parts.unknown > 1e-12) reasons.push('缺少有效记录');
+  if (unsplit > 1e-12) reasons.push('无法区分并发与空窗');
+  const note = untracked ? `${percent(untracked)} 未计入三项（${reasons.join('、')}）` : '';
+  return { remaining: parts.remaining, used: parts.used, metrics, untracked, note };
+}
+
+function metricTitle(metric) {
+  return metric.fraction == null ? `${metric.title} · 数据不足，暂无法估算` : metric.title;
+}
+
+function renderMetricGrid(view) {
+  const metrics = view?.metrics ?? attributionFields;
+  return `<div class="metrics-grid" data-count="${metrics.length}">${metrics.map(metric => `
+    <div class="metric-cell" title="${esc(metricTitle(metric))}">
+      <span class="metric-k"><span class="dot ${metric.tone}"></span>${metric.label}</span>
+      <span class="metric-v num ${metric.fraction == null ? 'muted' : `${metric.tone}-text`}">${esc(usageText(metric.fraction))}</span>
+    </div>
+  `).join('')}</div>`;
+}
+
+function renderInlineMetrics(view) {
+  return (view?.metrics ?? attributionFields).map(metric => {
+    const text = esc(usageText(metric.fraction));
+    return `<span class="${metric.tone}-text" title="${esc(metricTitle(metric))}" aria-label="${metric.label} ${text}">${metric.label.slice(0, 2)}<span class="metric-suffix">${metric.label.slice(2)}</span> ${text}</span>`;
+  }).join('');
+}
+
+function barAttributes(item, view) {
+  const breakdown = view.metrics.map(({ label, fraction }) => `${label} ${percent(fraction)}`);
+  if (view.note) breakdown.push(`灰纹 ${view.note}`);
+  const valueText = `已用 ${percent(view.used)} · ${breakdown.join(' · ')}`;
+  return `role="meter" aria-label="额度已用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${(view.used * 100).toFixed(2)}" aria-valuetext="${esc(valueText)}" title="${esc(`${quotaStatus(item).title} · ${valueText}`)}"`;
+}
+
+function renderUsageSegments(view) {
+  const segments = [...view.metrics, { tone: 'untracked', fraction: view.untracked }];
+  return segments.filter(({ fraction }) => fraction > 0).map(({ tone, fraction }) =>
+    `<div class="seg-${tone}" style="width:${fraction * 100}%"></div>`
+  ).join('');
+}
+
+function renderWeeklyActivation(account) {
+  const reminder = account.weeklyActivation;
+  if (!reminder) return '';
+  const title = reminder.type === 'weekly-all' ? '全体重置 · 待激活' : '周额度待激活';
+  return `<div class="weekly-activation-note">
+    <strong>${title}</strong>
+    <button type="button" class="weekly-confirm" data-confirm-activation="${esc(account.email)}" data-activation-id="${esc(reminder.id)}"
+      title="确认已在其他设备激活，从现在开始估算倒计时" ${state.loading || !reminder.id ? 'disabled' : ''}>已激活</button>
+  </div>`;
+}
+
+function poolsWithEstimates(account, estimates = account.weeklyEstimates || []) {
+  const pools = account.pools || [];
+  return [...pools, ...estimates.filter(item => !pools.some(pool => pool.pool === item.pool))];
 }
 
 function renderOverviewStrip(accounts, selectedEmail, nowMs) {
@@ -130,28 +238,28 @@ function renderOverviewStrip(accounts, selectedEmail, nowMs) {
       const liveDot = a.isActive ? `<span class="live-dot" title="当前登录账号"></span>` : '';
       const activeTag = a.isActive ? `<span class="ov-active-tag">当前</span>` : '';
       const renewHtml = renderRenewBadge(a);
-      const pools = a.pools || [];
+      const estimates = new Map((a.weeklyEstimates || []).map(item => [item.pool, item]));
+      const pools = poolsWithEstimates(a);
 
       const poolRowsHtml = pools.length
         ? pools
             .map(p => {
               const w = p.weekly;
-              const extraAttrs = /claude|gpt/i.test(p.poolLabel) ? `data-overview-extra${state.overviewExtraOpen ? '' : ' hidden'}` : '';
+              const estimate = estimates.get(p.pool);
+              const extraAttrs = p.pool === 'claude' ? `data-overview-extra${state.overviewExtraOpen ? '' : ' hidden'}` : '';
               const shortPool = p.poolLabel.includes('Claude') ? 'Claude / GPT' : p.poolLabel;
-              if (!w) {
+              const view = quotaView(w);
+              if (!view) {
                 return `
                   <div class="ov-pool-row" ${extraAttrs}>
                     <span class="ov-pool-name">${esc(shortPool)}</span>
-                    <span class="muted tiny">暂无周限额采样</span>
+                    ${estimate ? renderWeeklyCountdown(estimate.resetTimeMs, true) : '<span class="muted tiny">暂无周限额采样</span>'}
                   </div>
                 `;
               }
+              const { stale } = quotaStatus(w);
               const pace = calcWeeklyPace(w, nowMs);
-              const remainPct = pace ? pace.remainPct : Math.max(0, Math.min(100, w.remainingFraction * 100));
-              const parts = quotaBreakdown(w);
-              const selfPct = parts.self * 100;
-              const otherPct = parts.other * 100;
-              const untrackedPct = parts.untracked * 100;
+              const remainPct = view.remaining * 100;
               const remainCls = remainPct < 15 ? 'danger-text' : remainPct < 30 ? 'warn-text' : '';
 
               let paceBadge = '';
@@ -170,31 +278,23 @@ function renderOverviewStrip(accounts, selectedEmail, nowMs) {
               }
 
               const surgeBadge = w.hasSurgeAlert ? `<span class="tag tag-danger">猛刷</span>` : '';
-              const hasResetTime = Number.isFinite(w.resetTimeMs) && w.resetTimeMs > 0;
-              const resetHtml = hasResetTime
-                ? `<time class="ov-reset num" datetime="${new Date(w.resetTimeMs).toISOString()}" title="周额度重置：${esc(new Date(w.resetTimeMs).toLocaleString('zh-CN', { hour12: false }))}（本地时间）">${fmtResetCountdown(w.resetTimeMs)}</time>`
-                : `<span class="ov-reset">重置时间尚未提供</span>`;
+              const resetHtml = renderWeeklyCountdown(estimate?.resetTimeMs ?? w.resetTimeMs, Boolean(estimate));
               return `
-                <div class="ov-pool-item" ${extraAttrs}>
+                <div class="ov-pool-item" ${stale ? 'data-stale' : ''} ${extraAttrs}>
                   <div class="ov-pool-top">
                     <span class="ov-pool-name">${esc(shortPool)}</span>
                     ${resetHtml}
                     <div class="ov-pool-metrics num">
-                      ${quotaStatus(w).stale ? '<span class="pace-pill is-neutral" title="这是该账号上次采样的额度，尚未获得新数据">上次采样</span>' : surgeBadge}
+                      ${stale ? '<span class="pace-pill is-neutral" title="这是该账号上次采样的额度，尚未获得新数据">上次采样</span>' : surgeBadge}
                       ${paceBadge}
-                      <span class="ov-remain ${remainCls}">${remainPct.toFixed(1)}%</span>
+                      <span class="ov-remain ${remainCls}">${esc(percent(view.remaining))}</span>
                     </div>
                   </div>
-                  <div class="ov-bar-track" ${barAttributes(w, parts)}>
-                    <div class="seg-self" style="width:${selfPct}%"></div>
-                    <div class="seg-other" style="width:${otherPct}%"></div>
-                    ${untrackedPct > 0 ? `<div class="seg-untracked" style="width:${untrackedPct}%"></div>` : ''}
+                  <div class="ov-bar-track" ${barAttributes(w, view)}>
+                    ${renderUsageSegments(view)}
                     ${markerHtml}
                   </div>
-                  <div class="ov-pool-sub num">
-                    <span class="self-text">本人 -${selfPct.toFixed(1)}%</span>
-                    <span class="other-text">他人 -${otherPct.toFixed(1)}%</span>
-                  </div>
+                  <div class="ov-pool-sub num">${renderInlineMetrics(view)}</div>
                 </div>
               `;
             })
@@ -202,7 +302,8 @@ function renderOverviewStrip(accounts, selectedEmail, nowMs) {
         : `<div class="muted tiny">暂无模型池采样</div>`;
 
       return `
-        <button type="button" class="ov-card ${isSelected ? 'active' : ''}" ${index >= 3 ? `data-overview-more${state.overviewAccountsOpen ? '' : ' hidden'}` : ''} data-email="${esc(a.email)}" title="${esc(a.email)}">
+        <article class="ov-card ${isSelected ? 'active' : ''}" ${a.weeklyActivation ? 'data-weekly-activation' : ''} ${index >= 3 ? `data-overview-more${state.overviewAccountsOpen ? '' : ' hidden'}` : ''}>
+          <button type="button" class="ov-card-select" data-email="${esc(a.email)}" aria-label="查看 ${esc(label)} 的额度" aria-pressed="${isSelected}" title="${esc(a.email)}"></button>
           <div class="ov-card-head">
             <div class="ov-card-title-wrap">
               ${liveDot}
@@ -211,67 +312,55 @@ function renderOverviewStrip(accounts, selectedEmail, nowMs) {
             </div>
             ${renewHtml}
           </div>
+          ${renderWeeklyActivation(a)}
           <div class="ov-pools">${poolRowsHtml}</div>
-        </button>
+        </article>
       `;
     })
     .join('');
 
   return `
     <div class="overview-section">
-      <div class="overview-head">
-        <span class="section-label">多账号周限额总览</span>
-        <div class="overview-actions" role="group" aria-label="总览显示选项">
-          ${accounts.length > 3 ? `<button type="button" class="overview-toggle" id="toggleOverviewAccounts" aria-expanded="${state.overviewAccountsOpen}" aria-controls="quotaOverviewGrid" aria-label="${state.overviewAccountsOpen ? '收起' : '展开'}更多账号（${accounts.length - 3}）">
-            <span>更多账号</span><span class="overview-count">${accounts.length - 3}</span>
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>` : ''}
-          <button type="button" class="overview-toggle" id="toggleOverviewExtra" aria-expanded="${state.overviewExtraOpen}" aria-controls="quotaOverviewGrid" aria-label="${state.overviewExtraOpen ? '收起' : '展开'} Claude / GPT 额度">
-            <span>Claude / GPT</span>
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-        </div>
-      </div>
       <div class="overview-grid" id="quotaOverviewGrid" style="--account-columns:${Math.min(3, accounts.length)}">${cardsHtml}</div>
     </div>
   `;
 }
 
-function renderBucketCard(item, title) {
+function renderBucketCard(item, title, estimatedAt) {
   const isWeekly = title.includes('周') || item?.window === 'weekly';
   const kindCls = isWeekly ? 'card-weekly' : 'card-5h';
   const periodPill = isWeekly
     ? `<span class="period-pill is-7d">7D</span>`
     : `<span class="period-pill is-5h">5H</span>`;
+  const estimatedHeader = estimatedAt ? `<span class="reset-chip">${renderWeeklyCountdown(estimatedAt, true)}</span>` : '';
 
-  if (!item) {
+  const view = quotaView(item);
+  if (!view) {
     return `
       <div class="card ${kindCls}">
         <div class="row">
           <div class="row-left">${periodPill}<span class="card-title">${esc(title)}</span></div>
-          <span class="muted tiny">暂无采样</span>
+          ${estimatedHeader || '<span class="muted tiny">暂无采样</span>'}
         </div>
+        ${renderMetricGrid(view)}
       </div>
     `;
   }
 
-  const remainPct = Math.max(0, Math.min(100, item.remainingFraction * 100));
-  const parts = quotaBreakdown(item);
-  const selfPct = parts.self * 100;
-  const otherPct = parts.other * 100;
-  const untrackedPct = parts.untracked * 100;
-  const hasUnknown = parts.unknown > 1e-12;
-  const hasMidCycle = untrackedPct > 1e-10;
-  const untrackedLabel = hasUnknown ? '未归因消耗' : '追踪前耗';
+  const remainPct = view.remaining * 100;
   const resetStr = fmtTime(item.resetTimeMs, isWeekly);
   const remainCls = remainPct < 15 ? 'danger-text' : remainPct < 30 ? 'warn-text' : '';
-  const localBrief = Number.isFinite(item.cycleLocalRequests) ? `${item.cycleLocalRequests}次 / ${Number.isFinite(item.cycleLocalTokens) ? fmtTokens(item.cycleLocalTokens) : '未知 Token'}` : '暂无本机计数';
+  const localBrief = Number.isFinite(item.cycleLocalRequests) && item.cycleLocalRequests >= 0
+    ? `${item.cycleLocalRequests}次 / ${fmtTokens(item.cycleLocalTokens)}` : '暂无本机计数';
+  const remainingRow = `<div class="pace-val-row">
+    <span class="pace-v num ${remainCls}">${esc(percent(view.remaining))}</span>
+    <span class="pace-sub num muted" title="${esc(localBrief)}">${esc(localBrief)}</span>
+  </div>`;
 
   const badges = [];
-  if (item.isExpired) badges.push(`<span class="tag tag-warn">已过期</span>`);
+  if (item.isExpired && !estimatedAt) badges.push(`<span class="tag tag-warn">已过期</span>`);
   else if (quotaStatus(item).stale) badges.push(`<span class="tag" title="${esc(quotaStatus(item).title)}">上次采样 ${fmtTime(item.sampledAtMs || item.lastAtMs, true)}</span>`);
-  if (item.hasSurgeAlert) badges.push(`<span class="tag tag-danger" title="检测到空窗期车友短时间高消耗">猛刷</span>`);
-  if (item.hasConcurrentSplit) badges.push(`<span class="tag tag-info" title="活跃段出现异常大额掉落，已估算拆分疑似车友并发消耗">疑似并发</span>`);
+  if (item.hasSurgeAlert) badges.push(`<span class="tag tag-danger" title="本机未观测到使用时，额度在短时间内大幅下降">猛刷</span>`);
 
   // Weekly compact dual-column pace bar + time marker
   let paceBlock = '';
@@ -300,10 +389,7 @@ function renderBucketCard(item, title) {
       <div class="pace-box">
         <div class="pace-col">
           <span class="pace-k">当前周剩</span>
-          <div class="pace-val-row">
-            <span class="pace-v num ${remainCls}">${remainPct.toFixed(1)}%</span>
-            <span class="pace-sub num muted">${esc(localBrief)}</span>
-          </div>
+          ${remainingRow}
         </div>
         <div class="pace-divider"></div>
         <div class="pace-col">
@@ -323,93 +409,17 @@ function renderBucketCard(item, title) {
       <div class="pace-box h5-summary">
         <div class="pace-col">
           <span class="pace-k">当前剩余</span>
-          <span class="pace-v num ${remainCls}">${remainPct.toFixed(1)}%</span>
+          ${remainingRow}
         </div>
         <div class="pace-divider"></div>
         <div class="pace-col">
           <span class="pace-k">${isWeekly ? '本周已用' : '本窗口已用'}</span>
-          <span class="pace-v num">${(100 - remainPct).toFixed(1)}%</span>
+          <span class="pace-v num">${esc(percent(view.used))}</span>
         </div>
       </div>
     `;
 
-  let estBox = '';
-  if (hasMidCycle && item.estimatedSelfFraction != null) {
-    const estSelf = (item.estimatedSelfFraction * 100).toFixed(1);
-    const estOther = (item.estimatedOtherFraction * 100).toFixed(1);
-    estBox = `
-      <div class="est-box">
-        <span class="est-label">全周期推算</span>
-        <span class="num">本人约 <strong class="self-text">-${estSelf}%</strong></span>
-        <span class="sep">/</span>
-        <span class="num">他人约 <strong class="other-text">-${estOther}%</strong></span>
-      </div>
-    `;
-  } else if (hasMidCycle) {
-    estBox = `
-      <div class="est-box muted">
-        ${hasUnknown ? '采样或本机计数不足，部分消耗无法区分本人和他人' : `首次采样前已有 ${untrackedPct.toFixed(1)}% 消耗，无法全部归因`}
-      </div>
-    `;
-  }
-
-  const headerRight = `<span class="reset-chip num muted">${Number.isFinite(item.resetTimeMs) ? `重置 ${esc(resetStr)}` : '重置时间尚未提供'}</span>`;
-
-  const metricsHtml = !isWeekly
-    ? `
-      <div class="metrics-grid h5-metrics ${hasMidCycle ? 'cols-3' : 'cols-2'}">
-        <div class="metric-cell">
-          <span class="metric-k"><span class="dot self"></span>本人归因</span>
-          <span class="metric-v num self-text">-${selfPct.toFixed(1)}%</span>
-          <span class="metric-sub num muted">${esc(localBrief)}</span>
-        </div>
-        <div class="metric-cell">
-          <span class="metric-k"><span class="dot other"></span>他人消耗</span>
-          <span class="metric-v num other-text">-${otherPct.toFixed(1)}%</span>
-          <span class="metric-sub muted">空窗归因</span>
-        </div>
-        ${hasMidCycle ? `<div class="metric-cell">
-          <span class="metric-k"><span class="dot untracked"></span>${untrackedLabel}</span>
-          <span class="metric-v num muted">${untrackedPct.toFixed(1)}%</span>
-          <span class="metric-sub muted">${hasUnknown ? '含采样缺口或计数异常' : '首次采样前已用'}</span>
-        </div>` : ''}
-      </div>
-    `
-    : hasMidCycle
-    ? `
-      <div class="metrics-grid cols-3">
-        <div class="metric-cell">
-          <span class="metric-k"><span class="dot self"></span>本人归因</span>
-          <span class="metric-v num self-text">-${selfPct.toFixed(1)}%</span>
-        </div>
-        <div class="metric-cell">
-          <span class="metric-k"><span class="dot other"></span>他人消耗</span>
-          <span class="metric-v num other-text">-${otherPct.toFixed(1)}%</span>
-        </div>
-        <div class="metric-cell">
-          <span class="metric-k"><span class="dot untracked"></span>${untrackedLabel}</span>
-          <span class="metric-v num muted">${untrackedPct.toFixed(1)}%</span>
-        </div>
-      </div>
-    `
-    : `
-      <div class="metrics-grid cols-2">
-        <div class="metric-cell">
-          <div class="metric-top">
-            <span class="metric-k"><span class="dot self"></span>本人归因</span>
-            <span class="metric-sub num muted">${esc(localBrief)}</span>
-          </div>
-          <span class="metric-v num self-text">-${selfPct.toFixed(1)}%</span>
-        </div>
-        <div class="metric-cell">
-          <div class="metric-top">
-            <span class="metric-k"><span class="dot other"></span>他人消耗</span>
-            <span class="metric-sub num muted">空窗归因</span>
-          </div>
-          <span class="metric-v num other-text">-${otherPct.toFixed(1)}%</span>
-        </div>
-      </div>
-    `;
+  const headerRight = estimatedHeader || `<span class="reset-chip num muted">${Number.isFinite(item.resetTimeMs) ? `重置 ${esc(resetStr)}` : '重置时间尚未提供'}</span>`;
 
   return `
     <div class="card ${kindCls}">
@@ -426,48 +436,46 @@ function renderBucketCard(item, title) {
       ${h5SummaryBlock}
 
       <div class="seg-bar-wrap">
-        <div class="seg-bar" ${barAttributes(item, parts)}>
-          <div class="seg-self" style="width:${selfPct}%"></div>
-          <div class="seg-other" style="width:${otherPct}%"></div>
-          ${untrackedPct > 0 ? `<div class="seg-untracked" style="width:${untrackedPct}%"></div>` : ''}
+        <div class="seg-bar" ${barAttributes(item, view)}>
+          ${renderUsageSegments(view)}
         </div>
         ${timeMarkerHtml}
       </div>
 
-      ${metricsHtml}
-      ${estBox}
+      ${renderMetricGrid(view)}
     </div>
   `;
 }
 
 function renderSegments(poolObj) {
-  const source = state.segWindow === 'weekly' ? poolObj?.weekly : poolObj?.fiveHour;
-  const fallback = state.segWindow === 'weekly' ? poolObj?.fiveHour : poolObj?.weekly;
-  const activeItem = source || fallback;
+  const activeItem = state.segWindow === 'weekly' ? poolObj?.weekly : poolObj?.fiveHour;
   const segs = activeItem?.recentSegments || [];
+  const [self, concurrent, idle] = attributionFields;
 
   const segRows = segs.length
     ? segs
         .map(s => {
           const isSelf = s.kind === 'self';
-          const isUnknown = s.kind === 'unknown';
+          const isIdle = s.kind === 'other' && s.requests === 0;
+          const hasSplit = isSelf && (s.concurrent || (fractionIsValid(s.otherSplitFraction) && s.otherSplitFraction > 0));
+          const field = hasSplit ? concurrent : isSelf ? self : isIdle ? idle : null;
           const rangeStr = `${fmtTime(s.startMs)} - ${fmtTime(s.endMs)}`;
-          const detail = isUnknown ? '计数缺失、回退或不一致' : isSelf ? `${s.requests} 次 (${fmtTokens(s.tokens)})` : '0 次请求';
-          const flagHtml = s.surge
-            ? `<span class="tag tag-danger">猛刷</span>`
-            : s.concurrent
-              ? `<span class="tag tag-info" title="已自动将约 -${((s.otherSplitFraction || 0) * 100).toFixed(1)}% 归入他人并发消耗">并发</span>`
-              : '';
+          const detail = isSelf
+            ? Number.isFinite(s.requests) && s.requests >= 0 ? `${s.requests} 次 (${fmtTokens(s.tokens)})` : '暂无本机计数'
+            : isIdle ? '本机未观测到使用' : '';
+          const hint = field?.title ?? `计数缺失、回退或不一致，未计入三项${fractionIsValid(s.deltaFraction) ? `（${percent(s.deltaFraction, 2)}）` : ''}`;
+          const surge = isIdle && s.surge;
           return `
-            <div class="seg-row ${s.surge ? 'is-surge' : ''}">
+            <div class="seg-row ${surge ? 'is-surge' : ''}" title="${esc(hint)}">
               <div class="seg-left">
-                <span class="seg-badge ${isUnknown ? 'muted' : isSelf ? 'is-self' : 'is-other'}">${isUnknown ? '未知' : isSelf ? '本人' : '他人'}</span>
-                ${flagHtml}
+                <span class="seg-badge ${field ? `is-${field.tone}` : 'muted'}">${hasSplit ? '并发' : field?.label ?? '缺测'}</span>
+                ${surge ? '<span class="tag tag-danger">猛刷</span>' : ''}
                 <span class="num muted">${esc(rangeStr)}</span>
               </div>
               <div class="seg-right num">
                 <span class="muted">${esc(detail)}</span>
-                <span class="seg-delta ${isUnknown ? 'muted' : isSelf ? 'self-text' : 'other-text'}">-${(s.deltaFraction * 100).toFixed(2)}%</span>
+                <span class="seg-delta ${isSelf ? 'self-text' : isIdle ? 'other-text' : 'muted'}">${hasSplit ? `${self.label} ` : ''}${field ? esc(usageText(s.deltaFraction, 2)) : '—'}</span>
+                ${hasSplit ? `<span class="seg-delta concurrent-text">${concurrent.label} ${esc(usageText(s.otherSplitFraction, 2))}</span>` : ''}
               </div>
             </div>
           `;
@@ -478,13 +486,13 @@ function renderSegments(poolObj) {
   return `
     <div class="seg-section">
       <div class="row">
-        <span class="section-label">断续分段明细</span>
+        <span class="section-label">断续分段明细<button type="button" id="toggleSegmentsBtn" class="list-more" aria-controls="segmentList" hidden></button></span>
         <div class="mini-tabs">
           <button type="button" class="mini-tab ${state.segWindow === '5h' ? 'active' : ''}" data-seg="5h">5 小时</button>
           <button type="button" class="mini-tab ${state.segWindow === 'weekly' ? 'active' : ''}" data-seg="weekly">周限额</button>
         </div>
       </div>
-      <div class="seg-list">${segRows}</div>
+      <div class="seg-list" id="segmentList">${segRows}</div>
     </div>
   `;
 }
@@ -499,22 +507,16 @@ function renderHistory(poolObj) {
     listHtml = `<div class="hist-list">${prevs
       .map(w => {
         const span = `${fmtDateShort(w.cycleStartMs)} ~ ${fmtDateShort(w.resetTimeMs)}`;
-        const selfVal = w.estimatedSelfFraction != null ? w.estimatedSelfFraction : w.selfFraction;
-        const otherVal = w.estimatedOtherFraction != null ? w.estimatedOtherFraction : w.otherFraction;
-        const isEst = w.untrackedInitialFraction >= 0.005 && w.estimatedSelfFraction != null;
+        const view = quotaView(w);
+        const requests = Number.isFinite(w.cycleLocalRequests) && w.cycleLocalRequests >= 0
+          ? `<span class="muted">(${w.cycleLocalRequests}次)</span>` : '';
         return `
-          <div class="hist-row num">
+          <div class="hist-row num"${view?.note ? ` title="${esc(view.note)}"` : ''}>
             <div class="hist-left">
               <span class="strong">${esc(span)}</span>
               ${w.hasSurgeAlert ? '<span class="tag tag-danger">猛刷</span>' : ''}
             </div>
-            <div class="hist-right">
-              <span class="self-text">本人 ${isEst ? '~' : ''}-${(selfVal * 100).toFixed(1)}%</span>
-              <span class="sep">/</span>
-              <span class="other-text">他人 ${isEst ? '~' : ''}-${(otherVal * 100).toFixed(1)}%</span>
-              <span class="muted">(${w.cycleLocalRequests}次)</span>
-              ${(w.unknownFraction || 0) > 0.00001 ? `<span class="muted">归因未知 ${(w.unknownFraction * 100).toFixed(1)}%</span>` : ''}
-            </div>
+            <div class="hist-right">${renderInlineMetrics(view)}${requests}</div>
           </div>
         `;
       })
@@ -523,26 +525,104 @@ function renderHistory(poolObj) {
 
   return `
     <div class="hist-section ${state.historyOpen ? 'is-open' : ''}">
-      <button type="button" class="hist-toggle" id="toggleHistoryBtn">
+      <button type="button" class="hist-toggle" id="toggleHistoryBtn" aria-controls="historyList" aria-expanded="${state.historyOpen}">
         <span class="hist-title">历史周账单（${esc(countText)}）</span>
         <span class="hist-toggle-hint muted">${state.historyOpen ? '收起' : '展开'}</span>
       </button>
-      <div class="hist-body">${listHtml}</div>
+      <div class="hist-body" id="historyList">${listHtml}</div>
     </div>
   `;
+}
+
+const resetSite = 'https://agyresets.com/';
+const resetNames = { reset: '重置已公告', scheduled: '重置预告', watch: '观察信号' };
+
+function renderResetMonitor() {
+  const monitor = state.report?.publicReset;
+  if (!monitor) return '';
+  const fresh = monitor.state === 'fresh';
+  const item = fresh && (monitor.scheduled || monitor.watch) || monitor.latest;
+  const status = fresh ? (monitor.scheduled ? '有预告' : monitor.watch ? '有信号' : '暂无预告')
+    : ({ cached: '暂用缓存', stale: '数据待更新', waiting: '等待首次检查', unavailable: '暂不可用' }[monitor.state] || '等待更新');
+  const tone = !fresh ? 'quiet' : monitor.scheduled || monitor.watch ? 'signal' : 'live';
+  const eventLabel = item ? `${resetNames[item.type] || '最近公告'} · ` : '';
+  const summary = item?.scope || (fresh ? '暂无公开重置记录' : '等待 AGY Resets 返回公告');
+  const eventTime = item ? fmtTime(item.at, true) : '';
+  const summaryTitle = [eventLabel + summary, eventTime, item?.text].filter(Boolean).join(' · ');
+  const checked = monitor.checkedAt ? `上次成功检查 ${fmtTime(monitor.checkedAt, true)}` : '尚未成功检查';
+  return `<section class="reset-monitor reset-monitor-bar" aria-label="公开重置监测" title="${esc(summaryTitle)}" data-state="${esc(monitor.state)}">
+    <span class="reset-monitor-title"><span class="reset-dot ${tone}" aria-hidden="true"></span><span><span class="reset-title-prefix">公开</span>重置监测</span></span>
+    <span class="reset-monitor-summary num" title="${esc(summaryTitle)}">
+      <span class="reset-monitor-event">${eventLabel}<span class="reset-monitor-scope">${esc(summary)}</span></span>
+      ${eventTime ? `<span class="reset-monitor-time">${esc(eventTime)}</span>` : ''}
+    </span>
+    <span class="reset-monitor-state ${tone}" title="${esc(checked)}">${status}</span>
+    <span class="reset-monitor-links">
+      ${item?.url ? `<button type="button" class="reset-link" data-reset-link="${esc(item.url)}" aria-label="查看重置公告原帖">原帖 ↗</button>` : ''}
+      <button type="button" class="reset-link reset-source" data-reset-link="${resetSite}" title="数据来源 AGY Resets" aria-label="数据来源 AGY Resets">AGY<span class="reset-source-suffix"> Resets</span></button>
+    </span>
+  </section>`;
+}
+
+function renderOverviewToolbar(accounts = [], syncedTime = '') {
+  const hiddenPending = accounts.slice(3).filter(account => account.weeklyActivation).length;
+  return `<div class="overview-head">
+    <div class="overview-heading">
+      ${accounts.length ? '<span class="section-label overview-heading-title">多账号周限额总览</span>' : ''}
+      <span class="muted num tiny">自动归档${syncedTime ? ` | 更新 ${esc(syncedTime)}` : ''}</span>
+    </div>
+    <div class="overview-actions" role="group" aria-label="额度总览操作">
+      ${accounts.length > 3 ? `<button type="button" class="overview-toggle" id="toggleOverviewAccounts" aria-expanded="${state.overviewAccountsOpen}" aria-controls="quotaOverviewGrid" aria-label="${state.overviewAccountsOpen ? '收起' : '展开'}更多账号（${accounts.length - 3}）${hiddenPending ? `，${hiddenPending} 个待激活` : ''}">
+        <span>更多账号</span><span class="overview-count" ${hiddenPending ? 'data-weekly-activation' : ''}>${hiddenPending ? `${hiddenPending} 个待激活` : accounts.length - 3}</span>
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>` : ''}
+      ${accounts.length ? `<button type="button" class="overview-toggle" id="toggleOverviewExtra" aria-expanded="${state.overviewExtraOpen}" aria-controls="quotaOverviewGrid" aria-label="${state.overviewExtraOpen ? '收起' : '展开'} Claude / GPT 额度">
+        <span>Claude / GPT</span>
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>` : ''}
+      <button type="button" class="btn" id="refreshBtn" ${state.loading ? 'disabled' : ''}>${state.loading ? '同步中' : '刷新'}</button>
+    </div>
+  </div>`;
+}
+
+function openResetLink(url) {
+  if (url !== resetSite && !/^https:\/\/x\.com\/[a-z0-9_]{1,30}\/status\/\d{10,25}$/i.test(url)) return;
+  void Promise.resolve(app.openLink({ url })).catch(() => {});
+}
+
+function showResetNotice(item) {
+  const activation = item?.type === 'weekly-account' || item?.type === 'weekly-all';
+  const title = activation ? item.title : item && resetNames[item.type];
+  if (!title) return;
+  document.querySelector('.reset-panel-notice')?.remove();
+  const notice = document.createElement('aside');
+  notice.className = 'reset-monitor reset-panel-notice';
+  notice.dataset.tone = item.type === 'reset' ? 'live' : 'signal';
+  notice.setAttribute('role', 'status');
+  notice.innerHTML = `<div class="reset-monitor-head"><strong>${esc(title)}</strong><button type="button" class="reset-link" aria-label="关闭提醒">×</button></div>
+    <p>${activation ? esc(item.detail) : `${esc(item.scope)} · ${esc(fmtTime(item.at, true))}`}</p>
+    ${item.url ? '<button type="button" class="reset-link" aria-label="查看 AGY Resets 原帖">查看原帖 ↗</button>' : ''}`;
+  notice.querySelector('button').onclick = () => notice.remove();
+  const source = notice.querySelector(':scope > button');
+  if (source) source.onclick = () => openResetLink(item.url);
+  document.body.append(notice);
+  setTimeout(() => notice.remove(), 18_000);
 }
 
 function render() {
   const root = document.getElementById('root');
   if (!root) return;
+  const resetSlot = document.getElementById('panelResetSlot');
+  const nextResetBar = renderResetMonitor();
+  if (resetSlot && nextResetBar !== resetBarHtml) {
+    resetSlot.innerHTML = nextResetBar;
+    resetBarHtml = nextResetBar;
+  }
 
   if (!state.report) {
     root.innerHTML = `
       <div class="wrap">
-        <div class="header">
-          <span class="muted tiny">自动归档</span>
-          <button type="button" class="btn" id="refreshBtn" ${state.loading ? 'disabled' : ''}>${state.loading ? '同步中' : '刷新'}</button>
-        </div>
+        ${renderOverviewToolbar()}
         <div class="card muted">${state.error ? esc(state.error) : '正在读取本机配额记录...'}</div>
       </div>
     `;
@@ -554,10 +634,7 @@ function render() {
   if (!accounts.length) {
     root.innerHTML = `
       <div class="wrap">
-        <div class="header">
-          <span class="muted tiny">自动归档</span>
-          <button type="button" class="btn" id="refreshBtn">刷新</button>
-        </div>
+        ${renderOverviewToolbar([], fmtTime(state.report.generatedAtMs))}
         <div class="card muted">暂未找到 agy-powertools 的配额采样文件（quota-samples.json），请确认已启用 agy-powertools。</div>
       </div>
     `;
@@ -571,18 +648,20 @@ function render() {
     state.selectedEmail = active.email;
   }
   const acct = accounts.find(a => a.email === state.selectedEmail) || accounts[0];
-  const pools = acct.pools || [];
+  const pools = poolsWithEstimates(acct, (acct.weeklyEstimates || []).filter(item => item.pool));
   if (!pools.some(p => p.pool === state.selectedPool)) {
     state.selectedPool = pools[0]?.pool || '';
   }
   const poolObj = pools.find(p => p.pool === state.selectedPool) || pools[0];
+  const estimates = acct.weeklyEstimates || [];
+  const estimatedAt = (estimates.find(item => item.pool === poolObj?.pool) || estimates.find(item => !item.pool))?.resetTimeMs;
 
   const acctTabsHtml = accounts
     .map(a => {
       const label = acctDisplayName(a);
       const liveDot = a.isActive ? `<span class="live-dot" title="当前登录账号"></span>` : '';
       const dueDot = a.daysToRenew != null && a.daysToRenew <= 3 ? `<span class="due-dot" title="临近续费"></span>` : '';
-      return `<button type="button" class="pill ${a.email === acct.email ? 'active' : ''}" data-email="${esc(a.email)}" title="${esc(a.email)}">${liveDot}<span>${esc(label)}</span>${dueDot}</button>`;
+      return `<button type="button" class="pill ${a.email === acct.email ? 'active' : ''}" ${a.weeklyActivation ? 'data-weekly-activation' : ''} data-email="${esc(a.email)}" title="${esc(a.email)}">${liveDot}<span>${esc(label)}</span>${dueDot}${a.weeklyActivation ? '<span class="weekly-pill-label">待激活</span>' : ''}</button>`;
     })
     .join('');
 
@@ -593,6 +672,7 @@ function render() {
   const nowMs = state.report.generatedAtMs || Date.now();
   const syncedTime = fmtTime(nowMs);
   const overviewHtml = renderOverviewStrip(accounts, acct.email, nowMs);
+  const globalPending = accounts.filter(account => account.weeklyActivation?.type === 'weekly-all').length;
 
   const draft = state.metaDraft || { alias: acct.alias || '', monthlyFee: acct.monthlyFee ?? '', renewDate: acct.renewDate || '' };
   const metaBarHtml = state.editingMeta
@@ -619,27 +699,24 @@ function render() {
 
   root.innerHTML = `
     <div class="wrap">
-      <div class="header">
-        <div class="brand">
-          <div class="muted num tiny">自动归档 | 更新 ${esc(syncedTime)}</div>
-        </div>
-        <button type="button" class="btn" id="refreshBtn" ${state.loading ? 'disabled' : ''}>${state.loading ? '同步中' : '刷新'}</button>
-      </div>
+      ${renderOverviewToolbar(accounts, syncedTime)}
 
       ${state.error ? `<div class="err-banner">${esc(state.error)}</div>` : ''}
 
+      ${globalPending ? `<div class="weekly-activation-summary"><strong>全体额度重置已公告</strong><span>${globalPending} 个账户待激活，请分别登录使用一次</span></div>` : ''}
       ${overviewHtml}
 
       <div class="detail-toolbar">
         <div class="selector-block">
           <div class="pill-group narrow-only-pills">${acctTabsHtml}</div>
+          ${acct.weeklyActivation ? `<div class="weekly-activation-selected">${renderWeeklyActivation(acct)}</div>` : ''}
           ${metaBarHtml}
         </div>
         <div class="pool-row">${poolTabsHtml}</div>
       </div>
 
       <div class="cards-grid">
-        ${renderBucketCard(poolObj?.weekly, '周限额')}
+        ${renderBucketCard(poolObj?.weekly, '周限额', estimatedAt)}
         ${renderBucketCard(poolObj?.fiveHour, '5 小时窗口')}
       </div>
 
@@ -653,10 +730,56 @@ function render() {
   bindEvents(acct);
 }
 
+// Keep complete rows in the desktop preview, even when a long amount wraps.
+function fitDetailLists() {
+  const grid = document.querySelector('.bottom-grid');
+  if (!grid || !window.__QUOTA_SPLIT_NATIVE__) return;
+  const wide = matchMedia('(min-width: 760px)').matches;
+  const preview = wide && !state.overviewAccountsOpen && !state.overviewExtraOpen;
+  const segments = document.getElementById('toggleSegmentsBtn');
+  const history = document.getElementById('toggleHistoryBtn');
+  for (const row of grid.querySelectorAll('[hidden].seg-row, [hidden].hist-row')) row.hidden = false;
+  if (!wide) {
+    segments.hidden = true;
+    history.disabled = false;
+    history.setAttribute('aria-expanded', String(state.historyOpen));
+    history.querySelector('.hist-toggle-hint').textContent = state.historyOpen ? '收起' : '展开';
+    return;
+  }
+  const bottom = innerHeight - parseFloat(getComputedStyle(grid.parentElement).paddingBottom);
+  const overflowRows = section => {
+    if (!preview) return [];
+    const style = getComputedStyle(section);
+    const edge = bottom - parseFloat(style.paddingBottom) - parseFloat(style.borderBottomWidth);
+    return [...section.querySelectorAll('.seg-row, .hist-row')].filter(row =>
+      row.getBoundingClientRect().bottom + window.scrollY > edge
+    );
+  };
+  const lists = [
+    [segments, state.segmentsOpen, overflowRows(grid.querySelector('.seg-section'))],
+    [history, state.historyOpen, overflowRows(grid.querySelector('.hist-section'))],
+  ];
+  for (const [button, open, extra] of lists) {
+    for (const row of extra) row.hidden = !open;
+    if (button === segments) button.hidden = !extra.length;
+    else button.disabled = !extra.length;
+    button.setAttribute('aria-expanded', String(open || !extra.length));
+    const hint = button === segments ? button : button.querySelector('.hist-toggle-hint');
+    hint.textContent = open ? '收起' : `展开 ${extra.length} 条`;
+  }
+}
+
 function bindEvents(acct) {
+  fitDetailLists();
   if(state.report || state.error)app.notifyRendered?.({editing:state.editingMeta});
   const refreshBtn = document.getElementById('refreshBtn');
-  if (refreshBtn) refreshBtn.onclick = () => void fetchLatest();
+  if (refreshBtn) refreshBtn.onclick = () => void fetchLatest(true);
+  document.querySelectorAll('[data-reset-link]').forEach(button => {
+    button.onclick = () => openResetLink(button.dataset.resetLink);
+  });
+  document.querySelectorAll('[data-confirm-activation]').forEach(button => {
+    button.onclick = () => void confirmWeeklyActivation(button.dataset.confirmActivation, button.dataset.activationId);
+  });
 
   const overviewToggle = document.getElementById('toggleOverviewExtra');
   if (overviewToggle) overviewToggle.onclick = () => {
@@ -665,6 +788,7 @@ function bindEvents(acct) {
     const label = `${state.overviewExtraOpen ? '收起' : '展开'} Claude / GPT`;
     overviewToggle.setAttribute('aria-expanded', String(state.overviewExtraOpen));
     overviewToggle.setAttribute('aria-label', `${label} 额度`);
+    fitDetailLists();
   };
 
   const accountsToggle = document.getElementById('toggleOverviewAccounts');
@@ -674,22 +798,30 @@ function bindEvents(acct) {
     extraCards.forEach(card => { card.hidden = !state.overviewAccountsOpen; });
     accountsToggle.setAttribute('aria-label', `${state.overviewAccountsOpen ? '收起' : '展开'}更多账号（${extraCards.length}）`);
     accountsToggle.setAttribute('aria-expanded', String(state.overviewAccountsOpen));
+    fitDetailLists();
   };
 
   document.querySelectorAll('[data-email]').forEach(el => {
     el.onclick = () => {
       state.followActiveAccount = false;
       state.selectedEmail = el.getAttribute('data-email') || '';
+      state.segmentsOpen = state.historyOpen = false;
       state.selectedPool = '';
       state.editingMeta = false;
       state.metaDraft = null;
       render();
     };
   });
+  document.querySelectorAll('.ov-card').forEach(card => {
+    card.onclick = event => {
+      if (!event.target.closest('button')) card.querySelector('.ov-card-select').click();
+    };
+  });
 
   document.querySelectorAll('[data-pool]').forEach(el => {
     el.onclick = () => {
       state.selectedPool = el.getAttribute('data-pool') || '';
+      state.segmentsOpen = state.historyOpen = false;
       render();
     };
   });
@@ -697,10 +829,16 @@ function bindEvents(acct) {
   document.querySelectorAll('[data-seg]').forEach(el => {
     el.onclick = () => {
       state.segWindow = el.getAttribute('data-seg') || '5h';
+      state.segmentsOpen = false;
       render();
     };
   });
 
+  const segBtn = document.getElementById('toggleSegmentsBtn');
+  if (segBtn) segBtn.onclick = () => {
+    state.segmentsOpen = !state.segmentsOpen;
+    fitDetailLists();
+  };
   const histBtn = document.getElementById('toggleHistoryBtn');
   if (histBtn) {
     histBtn.onclick = () => {
@@ -756,17 +894,20 @@ function bindEvents(acct) {
 
 const app = window.__QUOTA_SPLIT_NATIVE__
   ? createNativeTransport(window.__QUOTA_SPLIT_NATIVE__)
-  : new App({ name: 'agy-quota-split', version: '1.4.2' }, {});
+  : new App({ name: manifest.name, version: manifest.version }, {});
 
-async function fetchLatest() {
+async function fetchLatest(manual = false) {
   if (state.loading) return;
   state.loading = true;
   state.error = '';
   render();
   try {
-    const res = await app.callServerTool({ name: 'refresh_quota_snapshot', arguments: {} });
+    const res = await app.callServerTool({ name: 'refresh_quota_snapshot', arguments: {
+      refreshReset: manual, showNotice: state.visible && !window.__QUOTA_SPLIT_NATIVE__
+    } });
     if (res?.structuredContent) {
       state.report = res.structuredContent;
+      if (state.visible && state.report.publicResetNotice) showResetNotice(state.report.publicResetNotice);
     }
   } catch (err) {
     state.error = `刷新失败：${err instanceof Error ? err.message : String(err)}`;
@@ -797,6 +938,33 @@ async function saveMeta(email, alias, monthlyFee, renewDate) {
   }
 }
 
+async function confirmWeeklyActivation(email, id) {
+  if (state.loading) return;
+  const restoreFocus = document.activeElement?.dataset.confirmActivation === email;
+  state.loading = true;
+  state.error = '';
+  render();
+  try {
+    const result = await app.callServerTool({ name: 'confirm_weekly_activation', arguments: { email, id } });
+    if (result?.isError || !result?.structuredContent) throw new Error(result?.content?.find(item => item.type === 'text')?.text || '本机额度服务未返回确认');
+    state.report = result.structuredContent;
+    const estimates = state.report.accounts.find(account => account.email === email)?.weeklyEstimates || [];
+    if (state.selectedEmail === email && estimates.length && !estimates.some(item => item.pool === state.selectedPool)) {
+      state.selectedPool = estimates[0].pool;
+    }
+  } catch (error) {
+    state.error = `确认激活失败：${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    state.loading = false;
+    render();
+    if (restoreFocus) {
+      [...document.querySelectorAll('[data-confirm-activation], [data-email]')].find(button =>
+        (button.dataset.confirmActivation === email || button.dataset.email === email) && button.getClientRects().length
+      )?.focus({ preventScroll: true });
+    }
+  }
+}
+
 app.ontoolinput = () => {
   if (!state.editingMeta) state.followActiveAccount = true;
   if (!state.report) {
@@ -824,6 +992,10 @@ app.onvisibilitychanged = visible => {
   if (visible) updateResetCountdowns();
   if (opening && !state.editingMeta) {
     state.overviewAccountsOpen = false;
+    if (window.__QUOTA_SPLIT_NATIVE__) {
+      state.overviewExtraOpen = state.segmentsOpen = state.historyOpen = false;
+      window.scrollTo(0, 0);
+    }
     state.followActiveAccount = true;
     render();
     // Refresh the login identity even when the cached quota report is recent.
@@ -847,6 +1019,8 @@ async function init() {
   }
 
   if(window.__QUOTA_SPLIT_NATIVE__) {
+    window.addEventListener('resize', fitDetailLists);
+    void document.fonts.ready.then(fitDetailLists);
     if(!state.report)void fetchLatest();
   } else setTimeout(() => {
     if (!state.report && !state.loading) {
@@ -858,6 +1032,19 @@ async function init() {
     updateResetCountdowns();
     if (state.visible && !state.loading && !state.editingMeta) void fetchLatest();
   }, 60_000);
+  setInterval(() => {
+    if (!state.visible || state.loading || state.editingMeta || !state.report) return;
+    const now = Date.now();
+    const since = state.report.generatedAtMs;
+    const crossed = at => at > since && at <= now;
+    const expired = state.report.accounts.some(account => account.isManaged &&
+      (account.pools.some(({ weekly }) => crossed(weekly?.resetTimeMs)) ||
+        account.weeklyEstimates?.some(estimate => crossed(estimate.resetTimeMs))));
+    if (expired) {
+      updateResetCountdowns();
+      void fetchLatest();
+    }
+  }, 15_000);
 }
 
 void init();

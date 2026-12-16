@@ -11,7 +11,9 @@ export async function discoverTargets() {
   return (await response.json()).filter(target => {
     try {
       const url = new URL(target.url);
-      return target.type === 'page' && url.protocol === 'https:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+      return target.type === 'page' && ['https:', 'http:'].includes(url.protocol)
+        && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+        && !url.username && !url.password;
     } catch { return false; }
   });
 }

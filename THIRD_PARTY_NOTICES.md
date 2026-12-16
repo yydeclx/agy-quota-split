@@ -1,6 +1,6 @@
 # Third-party notices
 
-This inventory accompanies Agy Quota Split 1.4.2. The project's own MIT license does not replace the licenses of the components listed below.
+This inventory accompanies Agy Quota Split 1.5.0. Each component retains its own license.
 
 ## Scope and provenance
 

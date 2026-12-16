@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { reconcileQuota } from './quota-breakdown.mjs';
 import { readQuotaSnapshots, mergeQuotaSnapshot } from './quota-snapshots.mjs';
+import { createTokenCostIndex } from './token-cost.mjs';
+import { calibratePoolCapacity, allocateDebits, pairedEvidence, poolCapacityForWindow } from './attribution-calibration.mjs';
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -26,6 +28,14 @@ export function getSamplesMtimeMs(powertoolsDir = defaultPowertoolsDataDir()) {
     if (error.code === 'ENOENT') return 0;
     throw error;
   }
+}
+
+export function getArchiveStamp(powertoolsDir = defaultPowertoolsDataDir()) {
+  const versions = ['quota-samples.json', 'account-timeline.json'].map(name => {
+    const file = statSync(join(powertoolsDir, name), { bigint: true, throwIfNoEntry: false });
+    return file ? `${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}` : '-';
+  });
+  return JSON.stringify(['coverage-v1', powertoolsDir, ...versions]);
 }
 
 function normalizeEmail(value) {
@@ -77,7 +87,10 @@ function sanitizePoint(cp) {
     fraction,
     observedCost: Number.isFinite(observedCost) && observedCost >= 0 ? observedCost : null,
     observedTokens: Number.isFinite(observedTokens) && observedTokens >= 0 ? observedTokens : null,
-    observedRequests: Number.isFinite(observedRequests) && observedRequests >= 0 ? observedRequests : null
+    observedRequests: Number.isSafeInteger(observedRequests) && observedRequests >= 0 ? observedRequests : null,
+    unpricedRequests: Number.isSafeInteger(cp.unpricedRequests) && cp.unpricedRequests >= 0 ? cp.unpricedRequests : null,
+    pricingMode: ['standard', 'promo'].includes(cp.pricingMode) ? cp.pricingMode : null,
+    scope: /^[01]{5}$/.test(cp.scope) ? cp.scope : null
   };
 }
 
@@ -100,7 +113,9 @@ function mergePoints(existingPoints = [], incomingPoints = []) {
       prev.fraction === pt.fraction &&
       prev.observedRequests === pt.observedRequests &&
       prev.observedTokens === pt.observedTokens &&
-      prev.observedCost === pt.observedCost
+      prev.observedCost === pt.observedCost &&
+      prev.unpricedRequests === pt.unpricedRequests &&
+      prev.pricingMode === pt.pricingMode && prev.scope === pt.scope
     ) {
       continue;
     }
@@ -144,10 +159,22 @@ export function syncLedger({
   const timelinePath = join(powertoolsDir, 'account-timeline.json');
   const ledgerPath = join(ledgerDir, 'ledger.json');
 
+  const cutoffMs = now - RETENTION_MS;
+  const isCurrent = (ledger, stamp) => ledger.archiveStamp === stamp &&
+    Object.values(ledger.cycles).every(cycle => cycle.resetTimeMs >= cutoffMs);
+  const unchanged = ledger => ({ ledger, ledgerPath, addedPoints: 0, touchedCycles: 0 });
+  const before = getArchiveStamp(powertoolsDir);
+  const snapshot = readLedger(ledgerPath);
+  if (isCurrent(snapshot, before)) return unchanged(snapshot);
+
   return withLedgerLock(ledgerPath, () => {
+    // Another writer may have finished while we waited. Capture input versions
+    // before reading so a change during the merge is retried on the next check.
+    const stamp = getArchiveStamp(powertoolsDir);
+    const ledger = readLedger(ledgerPath);
+    if (isCurrent(ledger, stamp)) return unchanged(ledger);
     const rawSamples = readJson(samplesPath, [], Array.isArray);
     const rawTimeline = readJson(timelinePath, [], Array.isArray);
-    const ledger = readLedger(ledgerPath);
     ledger.accountMeta = normalizeAccountMeta(ledger.accountMeta, ledger.aliases);
 
     let addedPoints = 0;
@@ -159,12 +186,17 @@ export function syncLedger({
         const { email, bucketId } = parseEntryId(entry.id);
         const resetTimeMs = Number(entry.resetTimeMs);
         const cycleKey = `${email}::${bucketId}::${resetTimeMs}`;
-        const incoming = Array.isArray(entry.checkpoints) ? entry.checkpoints : [];
+        const withScope = cp => ({ ...cp, scope: [entry.includeCli !== false, entry.includeT3Acp,
+          entry.includeOrcaAcp, entry.includeExternalAcp, cp?.sharedQuotaPool].map(v => v ? 1 : 0).join('') });
+        const incoming = Array.isArray(entry.checkpoints) ? entry.checkpoints.map(withScope) : [];
         if (!incoming.length) continue;
 
         const existing = ledger.cycles[cycleKey];
         const beforeLen = existing?.points?.length || 0;
         const merged = mergePoints(existing?.points || [], incoming);
+        // Pending readings are useful for the current panel but may be replaced
+        // or corrected by PowerTools. Never promote them to permanent history.
+        const pending = sanitizePoint(withScope(entry.pendingCheckpoint));
         const meta = classifyBucket(bucketId);
 
         ledger.cycles[cycleKey] = {
@@ -181,7 +213,8 @@ export function syncLedger({
           // observations independently, even when identical points are compacted.
           fractionAtMs: [...(existing?.points || []), ...incoming].map(sanitizePoint)
             .reduce((latest, point) => Math.max(latest, point?.atMs || 0), existing?.fractionAtMs || 0),
-          points: merged
+          points: merged,
+          ...(pending && pending.atMs > merged.at(-1)?.atMs && pending.atMs <= resetTimeMs ? { pending } : {})
         };
 
         if (merged.length > beforeLen) {
@@ -192,7 +225,6 @@ export function syncLedger({
     }
 
     // Prune cycles older than retention window (35 days)
-    const cutoffMs = now - RETENTION_MS;
     for (const key of Object.keys(ledger.cycles)) {
       const c = ledger.cycles[key];
       if (!c || (Number(c.resetTimeMs) || 0) < cutoffMs) {
@@ -210,6 +242,7 @@ export function syncLedger({
       }
     }
 
+    ledger.archiveStamp = stamp;
     ledger.version = 2;
     ledger.updatedAtMs = now;
     if (activeEmail) ledger.activeEmail = activeEmail;
@@ -274,38 +307,144 @@ function median(values) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function analyzeCycle(cycle, now) {
+function hasEventCoverage(detail, requests, tokens) {
+  return requests > 0 && detail?.requests === requests && detail.unpricedRequests === 0 &&
+    detail.inputTokens + detail.cacheReadTokens + detail.outputTokens === tokens &&
+    Number.isFinite(detail.weightedCostUsd);
+}
+
+function quotaCost(detail) {
+  return detail.models.reduce((sum, model) => sum + model.quotaCost, 0);
+}
+
+function prepareCycle(cycle, costIndex) {
   const pts = Array.isArray(cycle?.points) ? cycle.points.map(sanitizePoint).filter(Boolean) : [];
   if (!pts.length) return null;
-
+  const pending = sanitizePoint(cycle.pending);
+  if (pending && pending.atMs > pts.at(-1).atMs && pending.atMs <= cycle.resetTimeMs) pts.push(pending);
   const first = pts[0];
-  const last = pts[pts.length - 1];
-  const remainingFraction = last.fraction;
-  const totalUsedFraction = Math.max(0, 1 - remainingFraction);
+  const last = pts.at(-1);
   const windowDurationMs = cycle.window === 'weekly' ? SEVEN_DAYS_MS : FIVE_HOURS_MS;
-  const isExpired = Number(cycle.resetTimeMs) <= now;
-
-  // Pass 1: Collect raw step deltas and calibrate baseline cost-per-fraction from clean self steps
-  const steps = [];
-  const cleanRates = [];
-  for (let i = 1; i < pts.length; i++) {
-    const prev = pts[i - 1];
-    const cur = pts[i];
+  const cycleStartMs = cycle.resetTimeMs - windowDurationMs;
+  const eventsIn = (start, end) => costIndex.summarize(cycle.email, cycle.pool,
+    Math.max(cycleStartMs, start), Math.min(cycle.resetTimeMs, end));
+  const allEvents = eventsIn(cycleStartMs, last.atMs);
+  const covered = hasEventCoverage(allEvents, last.observedRequests, last.observedTokens);
+  const makeStep = (prev, cur) => {
     const dFrac = prev.fraction - cur.fraction;
     const dReqs = cur.observedRequests - prev.observedRequests;
     const dTok = Math.max(0, cur.observedTokens - prev.observedTokens);
-    const dCost = Math.max(0, cur.observedCost - prev.observedCost);
-    if (dFrac <= 0) continue;
-    const counterUncertain = ![prev.observedRequests, cur.observedRequests, prev.observedTokens, cur.observedTokens, prev.observedCost, cur.observedCost].every(Number.isFinite) || dReqs < 0 || cur.observedTokens < prev.observedTokens || cur.observedCost < prev.observedCost || (dReqs === 0 && (dTok > 0 || dCost > 0));
-    steps.push({ prev, cur, dFrac, dReqs, dTok, dCost, counterUncertain });
-    if (!counterUncertain && dReqs > 0 && dCost > 0.01 && dFrac >= 0.0005 && dFrac < 0.05) {
-      cleanRates.push(dCost / dFrac);
+    const rawCost = Math.max(0, cur.observedCost - prev.observedCost);
+    const detail = eventsIn(prev.atMs, cur.atMs);
+    const exact = hasEventCoverage(detail, dReqs, dTok);
+    const unpriced = cur.unpricedRequests !== null && (prev.unpricedRequests !== null
+      ? cur.unpricedRequests !== prev.unpricedRequests : cur.unpricedRequests > 0);
+    const external = costIndex.mixedSources || cur.scope?.slice(1).includes('1') ||
+      costIndex.hasRemote(cycle.email, cycle.pool, prev.atMs, cur.atMs);
+    const counterUncertain = ![prev.observedRequests, cur.observedRequests, prev.observedTokens,
+      cur.observedTokens, prev.observedCost, cur.observedCost].every(Number.isFinite) ||
+      dReqs < 0 || cur.observedTokens < prev.observedTokens || cur.observedCost < prev.observedCost ||
+      (prev.scope && cur.scope && prev.scope !== cur.scope) ||
+      (prev.pricingMode && cur.pricingMode && prev.pricingMode !== cur.pricingMode) ||
+      (dReqs === 0 && (dTok > 0 || rawCost > 0 || detail.requests > 0)) ||
+      (dReqs > 0 && !exact && (external || detail.requests > 0)) || unpriced || detail.unpricedRequests > 0;
+
+    // Exact event coverage is local to this interval. A missing request in
+    // another interval must not disable model pricing for the entire week.
+    const dCost = exact ? quotaCost(detail) : rawCost;
+    return { key: `${prev.atMs}:${cur.atMs}`, prev, cur, durationMs: cur.atMs - prev.atMs,
+      dFrac, dReqs, dTok, dCost, rawCost, counterUncertain: !!counterUncertain,
+      source: exact ? 'events' : 'counters', provisional: cur === pending,
+      costBetween: exact ? (from, to) => quotaCost(eventsIn(
+        Math.max(prev.atMs, from - 1), Math.min(cur.atMs, to))) : null,
+      continuous: exact && cur.atMs - prev.atMs > 10 * 60_000 &&
+        costIndex.continuous(cycle.email, cycle.pool, prev.atMs, cur.atMs, 10 * 60_000) };
+  };
+  const opening = makeStep({ ...first, atMs: Math.min(cycleStartMs, first.atMs), fraction: 1,
+    observedTokens: 0, observedRequests: 0, observedCost: 0, unpricedRequests: 0 }, first);
+  const steps = pts.slice(1).map((cur, i) => makeStep(pts[i], cur));
+  const selfTokenDetail = covered ? { ...allEvents, source: 'events' } : {
+    inputTokens: null, cacheReadTokens: null, outputTokens: null, cacheHitRate: null,
+    weightedCostUsd: last.observedCost, models: [], source: 'checkpoint-counters'
+  };
+  return { cycle, window: cycle.window, pts, steps, cycleStartMs, eventsIn, covered, opening, selfTokenDetail };
+}
+
+// Only old captures lacking independent calibration need this fallback. A
+// recent missing debit can settle in the next interval even without a rate.
+function sparseAllocations(steps) {
+  // API counter deltas cannot be compared to weighted subscription costs.
+  const baselines = new Map();
+  for (const source of ['events', 'counters']) {
+    const rates = steps.filter(step => step.source === source && !step.counterUncertain &&
+      !step.provisional && step.dReqs > 0 && step.dCost > 0.01 && step.dFrac >= 0.0005 && step.dFrac < 0.05)
+      .map(({ dCost, dFrac }) => dCost / dFrac);
+    if (rates.length >= 3) baselines.set(source, median(rates));
+  }
+  let pendingUntil = 0;
+  const rows = steps.map(step => {
+    const { dFrac, dReqs, dCost, cur, counterUncertain, deferIdle } = step;
+    const row = { self: 0, concurrent: 0, idle: 0, unknown: 0 };
+    if (counterUncertain || step.durationMs > 10 * 60_000) pendingUntil = 0;
+    if (dFrac <= 0) {
+      if (!counterUncertain && dReqs > 0) pendingUntil = cur.atMs + 10 * 60_000;
+      return row;
+    }
+    if (counterUncertain || (dReqs > 0 && cur.pricingMode && !(dCost > 0)) ||
+        (dReqs === 0 && (deferIdle || cur.atMs <= pendingUntil))) row.unknown = dFrac;
+    else if (dReqs === 0) row.idle = dFrac;
+    else {
+      const baseline = baselines.get(step.source);
+      const expected = baseline && dCost > 0 ? dCost / baseline : dFrac;
+      row.self = dFrac >= 0.04 && expected < dFrac * 0.4 ? Math.max(0.0005, expected) : dFrac;
+      row.concurrent = dFrac - row.self;
+    }
+    pendingUntil = 0;
+    return row;
+  });
+  return { rows, baseline: baselines.get(steps[0].source) };
+}
+
+function analyzeCycle(prepared, now, calibratedPoolUsd, evidence = null) {
+  const { cycle, pts, steps, cycleStartMs, eventsIn, opening, selfTokenDetail } = prepared;
+  const first = pts[0];
+  const last = pts.at(-1);
+  const remainingFraction = last.fraction;
+  const totalUsedFraction = Math.max(0, 1 - remainingFraction);
+  const isExpired = cycle.resetTimeMs <= now;
+  const rawInitialDrop = Math.max(0, 1 - first.fraction);
+  const openingUnknown = opening.counterUncertain || (first.observedRequests === 0 &&
+    first.pricingMode && first.atMs - cycleStartMs > 15 * 60_000);
+  const prior = !openingUnknown && first.observedRequests > 0 &&
+    (first.atMs < cycleStartMs - 60_000 || first.atMs - cycleStartMs > 15 * 60_000 || rawInitialDrop >= 0.08);
+  const knownOpening = prior && opening.source === 'events' && calibratedPoolUsd?.source === 'events' &&
+    calibratedPoolUsd.stable && opening.dCost > 0;
+  const timeline = [opening, ...steps].map((step, i) => ({
+    ...step,
+    // The live dashboard may be one DB scan ahead of the request cache.
+    // Until the next scan, leave an unmatched recent idle debit unassigned.
+    deferIdle: !isExpired && step.cur === last && !!step.cur.pricingMode && now - last.atMs < 90_000,
+    openingBalance: i === 0 && knownOpening,
+    counterUncertain: step.counterUncertain || (i === 0 && (openingUnknown || (prior && !knownOpening))) ||
+      (step.dReqs > 0 && calibratedPoolUsd && (step.source === 'counters'
+        ? calibratedPoolUsd.source !== 'counters'
+        : calibratedPoolUsd.source === 'counters' && Math.abs(step.dCost - step.rawCost) > 1e-6))
+  }));
+  const legacy = calibratedPoolUsd ? null : sparseAllocations(timeline);
+  const allocations = calibratedPoolUsd ? allocateDebits(timeline, calibratedPoolUsd.mid,
+    calibratedPoolUsd.source === 'events' && calibratedPoolUsd.stable,
+    cycle.window === 'weekly' ? evidence : null, cycle.window) : legacy.rows;
+  if (legacy) {
+    // Preserve the opening balance separately. A recovery beyond it must
+    // cancel all post-opening debits before reducing the opening balance.
+    const openingBudget = Math.min(totalUsedFraction, rawInitialDrop);
+    const gross = steps.reduce((sum, step) => sum + Math.max(0, step.dFrac), 0);
+    for (const [i, row] of allocations.entries()) {
+      const available = i ? totalUsedFraction - openingBudget : openingBudget;
+      const charged = i ? gross : rawInitialDrop;
+      if (charged > available) for (const key of Object.keys(row)) row[key] *= available / charged;
     }
   }
-
-  const baselineUsdPerFrac = cleanRates.length >= 3 ? median(cleanRates) : null;
-
-  // Pass 2: Attribute steps with concurrent-usage anomaly correction + surge flagging
   let trackedSelfFraction = 0;
   let trackedOtherFraction = 0;
   let unknownFraction = 0;
@@ -313,71 +452,50 @@ function analyzeCycle(cycle, now) {
   let trackedSelfTokens = 0;
   let trackedSelfRequests = 0;
   let trackedSelfCost = 0;
+  let comparableCost = 0, comparableFraction = 0;
   let hasSurgeAlert = false;
-  let hasConcurrentSplit = false;
+  let untrackedInitialFraction = 0;
+  let estimatedPreSelfFraction = null;
   const rawSegments = [];
 
-  for (const st of steps) {
-    const { prev, cur, dFrac, dReqs, dTok, dCost, counterUncertain } = st;
-    if (counterUncertain) {
-      unknownFraction += dFrac;
-      rawSegments.push({ kind: 'unknown', startMs: prev.atMs, endMs: cur.atMs, deltaFraction: dFrac, requests: null, tokens: null, costUsd: null, concurrent: false, surge: false });
-    } else if (dReqs === 0) {
-      trackedOtherFraction += dFrac;
-      rawSegments.push({
-        kind: 'other',
-        startMs: prev.atMs,
-        endMs: cur.atMs,
-        deltaFraction: dFrac,
-        requests: 0,
-        tokens: 0,
-        costUsd: 0,
-        concurrent: false,
-        surge: false
-      });
-    } else {
-      // Detect concurrent teammate heavy drain during a small self step:
-      // If drop >= 4% AND calibrated self cost explains < 40% of the drop, split out excess as concurrent other.
-      let selfPart = dFrac;
-      let otherPart = 0;
-      let isConcurrent = false;
-      if (baselineUsdPerFrac != null && baselineUsdPerFrac > 0 && dFrac >= 0.04 && dCost > 0) {
-        const expectedSelfFrac = dCost / baselineUsdPerFrac;
-        if (expectedSelfFrac < dFrac * 0.4) {
-          selfPart = Math.max(0.0005, Math.min(dFrac, expectedSelfFrac));
-          otherPart = Math.max(0, dFrac - selfPart);
-          isConcurrent = true;
-          hasConcurrentSplit = true;
-        }
-      }
-
-      trackedSelfFraction += selfPart;
-      trackedOtherFraction += otherPart;
-      concurrentSplitOther += otherPart;
+  for (const [i, step] of timeline.entries()) {
+    const { prev, cur, dReqs, dTok } = step;
+    const { self, concurrent, idle, unknown } = allocations[i];
+    const base = { startMs: prev.atMs, endMs: cur.atMs, concurrent: false, surge: false };
+    if (i === 0 && prior) {
+      untrackedInitialFraction = unknown;
+      if (!knownOpening) continue;
+    }
+    if (unknown > 0 && !(i === 0 && prior)) {
+      unknownFraction += unknown;
+      rawSegments.push({ ...base, kind: 'unknown', deltaFraction: unknown, requests: null, tokens: null, costUsd: null });
+    }
+    if (self > 0 || concurrent > 0 || (calibratedPoolUsd && dReqs > 0 && !step.counterUncertain && step.dCost > 0)) {
+      trackedSelfFraction += self;
+      trackedOtherFraction += concurrent;
+      concurrentSplitOther += concurrent;
       trackedSelfTokens += dTok;
       trackedSelfRequests += dReqs;
-      trackedSelfCost += dCost;
-
-      rawSegments.push({
-        kind: 'self',
-        startMs: prev.atMs,
-        endMs: cur.atMs,
-        deltaFraction: selfPart,
-        otherSplitFraction: otherPart,
-        requests: dReqs,
-        tokens: dTok,
-        costUsd: dCost,
-        concurrent: isConcurrent,
-        surge: false
-      });
+      trackedSelfCost += step.rawCost;
+      if (step.source === opening.source) {
+        comparableCost += step.dCost;
+        comparableFraction += self;
+      }
+      rawSegments.push({ ...base, kind: 'self', deltaFraction: self, otherSplitFraction: concurrent,
+        requests: dReqs, tokens: dTok, costUsd: step.rawCost, concurrent: concurrent > 0 });
+    }
+    if (idle > 0) {
+      trackedOtherFraction += idle;
+      // The opening balance is not a timed idle segment and cannot trigger a surge.
+      if (i > 0) rawSegments.push({ ...base, kind: 'other', deltaFraction: idle, requests: 0, tokens: 0, costUsd: 0 });
     }
   }
 
-  // Merge consecutive segments of the same kind when close in time (<= 30 min gap)
   const mergedSegments = [];
   for (const seg of rawSegments) {
-    const prev = mergedSegments[mergedSegments.length - 1];
-    if (prev && prev.kind === seg.kind && seg.startMs - prev.endMs <= 30 * 60 * 1000 && prev.concurrent === seg.concurrent) {
+    const prev = mergedSegments.at(-1);
+    if (prev && prev.kind === seg.kind && seg.startMs - prev.endMs <= 30 * 60_000 &&
+        seg.endMs - seg.startMs <= 30 * 60_000 && prev.concurrent === seg.concurrent) {
       prev.endMs = seg.endMs;
       prev.deltaFraction += seg.deltaFraction;
       prev.otherSplitFraction = (prev.otherSplitFraction || 0) + (seg.otherSplitFraction || 0);
@@ -389,90 +507,30 @@ function analyzeCycle(cycle, now) {
     }
   }
 
-  // Reconcile against actual net drop (first.fraction - last.fraction) so server-side
-  // reservation micro-bounces (+0.5% ~ +0.8%) never cause double-counted self/other totals.
-  const netTrackedDrop = Math.max(0, first.fraction - last.fraction);
-  const rawTrackedSum = trackedSelfFraction + trackedOtherFraction + unknownFraction;
-  let bounceScale = 1;
-  if (rawTrackedSum > 0 && netTrackedDrop < rawTrackedSum) {
-    bounceScale = netTrackedDrop / rawTrackedSum;
-    trackedSelfFraction *= bounceScale;
-    trackedOtherFraction *= bounceScale;
-    unknownFraction *= bounceScale;
-    concurrentSplitOther *= bounceScale;
-    for (const seg of mergedSegments) {
-      seg.deltaFraction *= bounceScale;
-      if (seg.otherSplitFraction) seg.otherSplitFraction *= bounceScale;
-    }
-  }
-
-  // Flag high-drain ("猛刷") alerts on merged other-only segments:
-  // Either >= 15% single idle drop, or >= 8% drop at a burn rate >= 15%/hour.
+  // Alerts use final post-refund amounts, including the sparse path.
   for (const seg of mergedSegments) {
-    if (seg.kind === 'other') {
-      const durationHours = Math.max(0.05, (seg.endMs - seg.startMs) / 3_600_000);
-      const ratePerHour = seg.deltaFraction / durationHours;
-      if (seg.deltaFraction >= 0.15 || (seg.deltaFraction >= 0.08 && ratePerHour >= 0.15)) {
-        seg.surge = true;
-        hasSurgeAlert = true;
-      }
+    if (seg.kind !== 'other') continue;
+    const hours = Math.max(0.05, (seg.endMs - seg.startMs) / 3_600_000);
+    if (seg.deltaFraction >= 0.15 || (seg.deltaFraction >= 0.08 && seg.deltaFraction / hours >= 0.15)) {
+      seg.surge = true;
+      hasSurgeAlert = true;
     }
   }
-
-  // Initial drop before our first checkpoint in this cycle
-  const cycleStartMs = cycle.resetTimeMs - windowDurationMs;
-  const rawInitialDrop = Math.max(0, 1 - first.fraction);
-  const initialDrop = Math.min(totalUsedFraction, rawInitialDrop);
-  let preOtherFraction = 0;
-  let untrackedInitialFraction = 0;
-  let estimatedPreSelfFraction = null;
-
-  if (initialDrop > 0) {
-    if (![first.observedRequests, first.observedTokens, first.observedCost].every(Number.isFinite)) {
-      unknownFraction += initialDrop;
-    } else if (first.observedRequests === 0 && first.observedTokens === 0 && first.observedCost === 0) {
-      preOtherFraction = initialDrop;
-    } else if (
-      first.observedRequests > 0 &&
-      first.atMs - cycleStartMs >= -60_000 &&
-      first.atMs - cycleStartMs <= 15 * 60 * 1000 &&
-      rawInitialDrop < 0.08
-    ) {
-      // agy-powertools only writes the first checkpoint after fraction drops below 1.0.
-      // When the first sample arrives within 15 minutes of a fresh cycle start with local requests,
-      // attribute that small opening drop to local activity (an estimate, not
-      // proof that other users were absent).
-      trackedSelfFraction += initialDrop;
-      trackedSelfRequests += first.observedRequests;
-      trackedSelfTokens += first.observedTokens;
-      trackedSelfCost += first.observedCost;
-      mergedSegments.unshift({
-        kind: 'self',
-        startMs: Math.max(cycleStartMs, first.atMs - 5 * 60 * 1000),
-        endMs: first.atMs,
-        deltaFraction: initialDrop,
-        otherSplitFraction: 0,
-        requests: first.observedRequests,
-        tokens: first.observedTokens,
-        costUsd: first.observedCost,
-        concurrent: false,
-        surge: false
-      });
-    } else {
-      untrackedInitialFraction = initialDrop;
-      // Prefer overall net self rate so estimates stay consistent with bounce-corrected selfFraction
-      const netUsdPerFrac =
-        trackedSelfFraction >= 0.003 && trackedSelfCost > 0
-          ? trackedSelfCost / trackedSelfFraction
-          : (baselineUsdPerFrac != null && bounceScale > 0 ? baselineUsdPerFrac / bounceScale : null);
-      if (netUsdPerFrac != null && netUsdPerFrac > 0 && first.observedCost > 0) {
-        estimatedPreSelfFraction = Math.min(initialDrop, first.observedCost / netUsdPerFrac);
-      }
-    }
+  if (prior && !knownOpening && opening.dCost > 0) {
+    const sameUnit = calibratedPoolUsd && (calibratedPoolUsd.source === 'counters') === (opening.source === 'counters');
+    const capacity = sameUnit ? calibratedPoolUsd.mid : (comparableFraction >= 0.003 && comparableCost > 0
+      ? comparableCost / comparableFraction : legacy?.baseline);
+    if (capacity > 0) estimatedPreSelfFraction = Math.min(untrackedInitialFraction, opening.dCost / capacity);
   }
 
-  const totalOtherConfirmed = trackedOtherFraction + preOtherFraction;
+  const totalOtherConfirmed = trackedOtherFraction;
   const totalSelfConfirmed = trackedSelfFraction;
+  const selfConfidenceRange = calibratedPoolUsd ? {
+    lowFraction: totalSelfConfirmed * calibratedPoolUsd.mid / calibratedPoolUsd.high,
+    midFraction: totalSelfConfirmed,
+    highFraction: Math.min(totalSelfConfirmed + concurrentSplitOther,
+      totalSelfConfirmed * calibratedPoolUsd.mid / calibratedPoolUsd.low)
+  } : null;
   const estimatedSelfTotalFraction =
     unknownFraction > MIN_FRAC_EPS ? null : estimatedPreSelfFraction != null
       ? Math.min(totalUsedFraction, totalSelfConfirmed + estimatedPreSelfFraction)
@@ -491,10 +549,10 @@ function analyzeCycle(cycle, now) {
     window: cycle.window,
     windowLabel: cycle.windowLabel,
     resetTimeMs: cycle.resetTimeMs,
-    cycleStartMs: cycle.resetTimeMs - windowDurationMs,
+    cycleStartMs,
     lastAtMs: cycle.lastAtMs,
-    fractionAtMs: cycle.fractionAtMs || last.atMs,
-    sampledAtMs: cycle.lastAtMs,
+    fractionAtMs: Math.max(cycle.fractionAtMs || 0, last.atMs),
+    sampledAtMs: Math.max(cycle.lastAtMs || 0, last.atMs),
     quotaSource: 'samples',
     firstObservedAtMs: first.atMs,
     isExpired,
@@ -504,12 +562,15 @@ function analyzeCycle(cycle, now) {
     selfFraction: totalSelfConfirmed,
     otherFraction: totalOtherConfirmed,
     concurrentSplitOther,
+    attributionMode: calibratedPoolUsd ? 'cost-calibrated' : 'raw-fallback',
+    calibratedPoolUsd,
+    selfConfidenceRange,
+    selfTokenDetail,
     untrackedInitialFraction,
     unknownFraction,
     estimatedSelfFraction: estimatedSelfTotalFraction,
     estimatedOtherFraction: estimatedOtherTotalFraction,
     hasSurgeAlert,
-    hasConcurrentSplit,
     cycleLocalRequests: last.observedRequests,
     cycleLocalTokens: last.observedTokens,
     cycleLocalCostUsd: last.observedCost,
@@ -518,7 +579,11 @@ function analyzeCycle(cycle, now) {
     trackedSelfCostUsd: trackedSelfCost,
     recentSegments: mergedSegments
   });
-  analyzed.recentSegments = analyzed.recentSegments.slice(-8).reverse();
+  analyzed.recentSegments = analyzed.recentSegments.slice(-8).reverse().map(segment => {
+    if (segment.kind !== 'self') return segment;
+    const detail = eventsIn(segment.startMs, segment.endMs);
+    return hasEventCoverage(detail, segment.requests, segment.tokens) ? { ...segment, selfTokenDetail: detail } : segment;
+  });
   return analyzed;
 }
 
@@ -533,6 +598,11 @@ function summarizeHistoryCycle(analyzed) {
     otherFraction: analyzed.otherFraction,
     untrackedInitialFraction: analyzed.untrackedInitialFraction,
     unknownFraction: analyzed.unknownFraction,
+    attributionMode: analyzed.attributionMode,
+    concurrentSplitOther: analyzed.concurrentSplitOther,
+    idleOtherFraction: analyzed.idleOtherFraction,
+    calibratedPoolUsd: analyzed.calibratedPoolUsd,
+    selfConfidenceRange: analyzed.selfConfidenceRange,
     estimatedSelfFraction: analyzed.estimatedSelfFraction,
     estimatedOtherFraction: analyzed.estimatedOtherFraction,
     hasSurgeAlert: analyzed.hasSurgeAlert,
@@ -557,16 +627,34 @@ export function buildQuotaReport({
   emailFilter = ''
 } = {}) {
   const snapshots = readQuotaSnapshots(powertoolsDir);
+  const savedAccounts = new Set(snapshots.map(account => account.email));
   const { ledger, ledgerPath, addedPoints } = syncLedger({ powertoolsDir, ledgerDir, now });
   const filterNorm = normalizeEmail(emailFilter);
   const metaMap = normalizeAccountMeta(ledger.accountMeta, ledger.aliases);
+  const costIndex = createTokenCostIndex(powertoolsDir);
+  const groups = new Map();
+  const preparedCycles = [];
+  for (const cycle of Object.values(ledger.cycles || {})) {
+    if (!cycle?.email || (filterNorm && cycle.email !== filterNorm)) continue;
+    const prepared = prepareCycle(cycle, costIndex);
+    if (!prepared) continue;
+    const group = `${cycle.email}::${cycle.pool}`;
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(prepared);
+    preparedCycles.push({ prepared, group });
+  }
+  const plans = new Map(snapshots.map(account => [account.email, account.plan]));
+  const capacities = new Map([...groups].map(([group, cycles]) => {
+    const { email, pool } = cycles[0].cycle;
+    return [group, calibratePoolCapacity(cycles, pool === 'gemini' ? plans.get(email) : null)];
+  }));
+  const evidence = new Map([...groups].map(([key, cycles]) => [key, pairedEvidence(cycles, capacities.get(key))]));
 
   const byEmail = new Map();
-  for (const cycle of Object.values(ledger.cycles || {})) {
-    if (!cycle || !cycle.email) continue;
-    if (filterNorm && cycle.email !== filterNorm) continue;
-    const analyzed = analyzeCycle(cycle, now);
-    if (!analyzed) continue;
+  for (const { prepared, group } of preparedCycles) {
+    const { cycle } = prepared;
+    const analyzed = analyzeCycle(prepared, now,
+      poolCapacityForWindow(capacities.get(group), cycle.window, groups.get(group), prepared), evidence.get(group));
 
     if (!byEmail.has(cycle.email)) {
       const m = metaMap[cycle.email] || { alias: '', monthlyFee: null, renewDate: '' };
@@ -645,6 +733,7 @@ export function buildQuotaReport({
       renewDate: a.renewDate,
       daysToRenew: a.daysToRenew,
       isActive: a.isActive,
+      isManaged: savedAccounts.has(a.email),
       lastAtMs: a.lastAtMs,
       pools: [...a.pools.values()]
         .map(p => {
@@ -694,14 +783,15 @@ export function formatSummaryText(report) {
         const win = item.window === 'weekly' ? '周限额' : '5小时';
         const status = item.isExpired ? '(已过期)' : '';
         const rem = (item.remainingFraction * 100).toFixed(1);
-        const selfPct = (item.selfFraction * 100).toFixed(1);
-        const otherPct = (item.otherFraction * 100).toFixed(1);
         const flags = [];
-        if (item.unknownFraction > MIN_FRAC_EPS) flags.push(`计数回退或不一致，归因未知 ${(item.unknownFraction * 100).toFixed(1)}%`);
         if (item.hasSurgeAlert) flags.push('他人猛刷预警');
-        if (item.hasConcurrentSplit) flags.push('已修正并发串扰');
-        const flagStr = flags.length ? ` [${flags.join('，')}]` : '';
-        lines.push(`  - ${p.poolLabel} ${win}${status}：剩余 ${rem}%，已追踪本人 -${selfPct}% / 他人 -${otherPct}%${flagStr}`);
+        const partial = item.unknownFraction + item.untrackedInitialFraction > 1e-12 ||
+          item.cycleLocalRequests === null || item.cycleLocalTokens === null;
+        const note = partial ? '仅含可归因部分' : '按本机记录估算';
+        const flagsText = flags.length ? ` [${flags.join('，')}]` : '';
+        const pct = value => item.snapshotOnly || !Number.isFinite(value) || (partial && value <= 1e-12)
+          ? '—' : `${(value * 100).toFixed(1)}%`;
+        lines.push(`  - ${p.poolLabel} ${win}${status}剩余 ${rem}%（${note}），本人消耗 ${pct(item.selfFraction)} / 并发他人 ${pct(item.concurrentSplitOther)} / 空窗他人 ${pct(item.idleOtherFraction)}${flagsText}`);
       }
     }
   }

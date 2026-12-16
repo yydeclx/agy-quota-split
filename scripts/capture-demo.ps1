@@ -12,7 +12,7 @@ foreach ($theme in @('light', 'dark')) {
     $profile = Join-Path ([IO.Path]::GetTempPath()) ('agy-synthetic-preview-' + [guid]::NewGuid().ToString('N'))
     $output = Join-Path $images "dashboard-$theme.png"
     $browserArgs = @('--headless=new', '--disable-gpu', '--no-first-run', '--hide-scrollbars',
-        '--window-size=1280,850', '--force-device-scale-factor=1', '--virtual-time-budget=2000',
+        '--window-size=1120,720', '--force-device-scale-factor=1', '--virtual-time-budget=2000',
         ('--user-data-dir="' + $profile + '"'), ('--screenshot="' + $output + '"'), ([uri]$page).AbsoluteUri)
     $process = Start-Process -FilePath $BrowserPath -ArgumentList $browserArgs -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $output)) { throw "Failed to capture $theme demo." }

@@ -1,18 +1,18 @@
 // A sample is acknowledged only after the entire archive/report operation succeeds.
-export function createArchiveGuard(readMtime, archive) {
-  let committedMtime = 0;
+export function createArchiveGuard(readStamp, archive) {
+  let committedStamp = 0;
   return {
     run(operation = archive) {
-      const mtime = readMtime();
+      const stamp = readStamp();
       const result = operation();
-      committedMtime = mtime;
+      committedStamp = stamp;
       return result;
     },
     check() {
-      const mtime = readMtime();
-      if (mtime <= 0 || mtime === committedMtime) return false;
+      const stamp = readStamp();
+      if (!stamp || stamp === committedStamp) return false;
       archive();
-      committedMtime = mtime;
+      committedStamp = stamp;
       return true;
     }
   };

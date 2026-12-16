@@ -9,7 +9,9 @@ export function readQuotaSnapshots(directory) {
   // which can also contain account credentials owned by PowerTools.
   return data.accounts.flatMap(account => {
     if (!account || typeof account.email !== 'string' || !account.email.trim()) return [];
-    return [{ email: account.email.trim().toLowerCase(), active: account.id === data.activeId,
+    const plan = account.tier?.id === 'g1-pro-tier' ? 'pro' :
+      account.tier?.id === 'g1-ultra-tier' ? 'ultra' : null;
+    return [{ email: account.email.trim().toLowerCase(), active: account.id === data.activeId, plan,
       sampledAtMs: Number.isFinite(account.syncedAtMs) ? account.syncedAtMs : 0,
       buckets: (Array.isArray(account.groups) ? account.groups : []).flatMap(group =>
         (Array.isArray(group?.buckets) ? group.buckets : []).flatMap(bucket => {
@@ -42,7 +44,8 @@ export function mergeQuotaSnapshot(existing, bucket, account, now) {
     isExpired: bucket.resetTimeMs !== null && bucket.resetTimeMs <= now,
     remainingFraction: bucket.remainingFraction, totalUsedFraction: 1 - bucket.remainingFraction,
     selfFraction: 0, otherFraction: 0, untrackedInitialFraction: 0, unknownFraction: 1 - bucket.remainingFraction,
-    concurrentSplitOther: 0, estimatedSelfFraction: null, estimatedOtherFraction: null,
+    concurrentSplitOther: 0, idleOtherFraction: 0, estimatedSelfFraction: null, estimatedOtherFraction: null,
+    attributionMode: 'raw-fallback', calibratedPoolUsd: null, selfConfidenceRange: null, selfTokenDetail: null,
     hasSurgeAlert: false, hasConcurrentSplit: false, cycleLocalRequests: null, cycleLocalTokens: null,
     cycleLocalCostUsd: null, trackedSelfRequests: 0, trackedSelfTokens: 0, trackedSelfCostUsd: 0, recentSegments: [] };
 }

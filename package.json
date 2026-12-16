@@ -1,6 +1,6 @@
 {
   "name": "agy-quota-split",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "private": true,
   "description": "Antigravity-only local quota dashboard. Requires Agy PowerTools for quota data; usage attribution is estimated.",
   "license": "MIT",
@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node scripts/build-ui.mjs",
     "sync": "npm run build && node scripts/sync-panels.mjs",
-    "test": "node --test scripts/test-bar-math.mjs scripts/test-quota-snapshots.mjs scripts/test-reliability.mjs && node scripts/test-native-errors.mjs",
+    "test": "node --test scripts/test-bar-math.mjs scripts/test-quota-snapshots.mjs scripts/test-reliability.mjs scripts/test-reset-monitor.mjs scripts/test-token-cost.mjs scripts/test-attribution-calibration.mjs scripts/test-quota-ui.mjs && node scripts/test-native-errors.mjs",
     "demo": "node scripts/build-demo.mjs"
   },
   "dependencies": {

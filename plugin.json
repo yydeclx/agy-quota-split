@@ -1,8 +1,8 @@
 {
   "name": "agy-quota-split",
   "displayName": "拼车额度",
-  "version": "1.4.2",
-  "description": "Antigravity 专用的本地多账号额度看板，依赖 Agy PowerTools 提供额度数据。查看周额度与 5 小时窗口、消耗归因估算、历史账单和续费备注，支持侧边栏与右上角浮层。",
+  "version": "1.5.0",
+  "description": "Antigravity 专用，依赖 Agy PowerTools。按模型和本机用量校准周额度与 5 小时消耗，估算本人消耗、并发他人和空窗他人，支持多账号总览与重置提醒。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开拼车额度面板",

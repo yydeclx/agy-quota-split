@@ -5,34 +5,73 @@ import {fileURLToPath} from 'node:url';
 import {join,dirname} from 'node:path';
 const root=join(dirname(fileURLToPath(import.meta.url)),'..');
 const now=Date.UTC(2026,10,30,12,0);
-const hour=3600000,day=24*hour;
-function quota(window,remaining,self,other,initial=0,reset=null){
-  return {window,remainingFraction:remaining,totalUsedFraction:1-remaining,
-    selfFraction:self,otherFraction:other,untrackedInitialFraction:initial,
-    unknownFraction:Math.max(0,1-remaining-self-other-initial),
-    resetTimeMs:reset,cycleStartMs:reset?reset-(window==='weekly'?7*day:5*hour):null,
-    lastAtMs:now,sampledAtMs:now,isExpired:false,hasSurgeAlert:false,hasConcurrentSplit:false,
-    cycleLocalRequests:window==='weekly'?326:56,cycleLocalTokens:window==='weekly'?58200000:8400000,
-    estimatedSelfFraction:null,estimatedOtherFraction:null,recentSegments:[]};
+const minute = 60_000, hour = 60 * minute, day = 24 * hour;
+const weeklyReset = now + 5 * day + 3 * hour;
+
+function quota(window, resetTimeMs, sampledAtMs, {
+  self = 0, concurrent = 0, idle = 0, initial = 0, unknown = 0, requests = 0, tokens = 0
+}) {
+  const other = concurrent + idle;
+  const used = self + other + initial + unknown;
+  return {
+    window, remainingFraction: 1 - used, totalUsedFraction: used,
+    selfFraction: self, concurrentSplitOther: concurrent, idleOtherFraction: idle, otherFraction: other,
+    untrackedInitialFraction: initial, unknownFraction: unknown,
+    resetTimeMs, cycleStartMs: resetTimeMs - (window === 'weekly' ? 7 * day : 5 * hour),
+    lastAtMs: sampledAtMs, sampledAtMs, isExpired: resetTimeMs <= now,
+    hasSurgeAlert: false, hasConcurrentSplit: concurrent > 0,
+    cycleLocalRequests: requests, cycleLocalTokens: tokens,
+    estimatedSelfFraction: null, estimatedOtherFraction: null, recentSegments: []
+  };
 }
-function account(index,geminiRemaining,claudeRemaining,active=false){
-  const weekly=quota('weekly',geminiRemaining,.18,.066,Math.max(0,1-geminiRemaining-.246),now+5*day+3*hour);
-  if(index!==1){weekly.selfFraction=.08;weekly.otherFraction=(1-geminiRemaining)*.5;weekly.untrackedInitialFraction=1-geminiRemaining-weekly.selfFraction-weekly.otherFraction;weekly.unknownFraction=0;}
-  const fiveHour=quota('5h',.86,.11,.03,0,now+2*hour+18*60000);
-  fiveHour.recentSegments=[
-    {kind:'self',startMs:now-35*60000,endMs:now-4*60000,deltaFraction:.06,requests:34,tokens:5100000},
-    {kind:'other',startMs:now-50*60000,endMs:now-35*60000,deltaFraction:.03,requests:0,tokens:0},
-    {kind:'self',startMs:now-80*60000,endMs:now-50*60000,deltaFraction:.05,requests:22,tokens:3300000}
+
+function previousWeek(weeksAgo, usage) {
+  const reset = weeklyReset - weeksAgo * 7 * day;
+  return quota('weekly', reset, reset - minute, usage);
+}
+
+function account(index, gemini, claude, sampledAt = now) {
+  const weekly = quota('weekly', weeklyReset, sampledAt, { ...gemini, requests: 326, tokens: 58_200_000 });
+  const fiveHour = quota('5h', now + 2 * hour + 18 * minute, sampledAt,
+    { self: .11, concurrent: .025, idle: .045, requests: 56, tokens: 8_400_000 });
+  const ago = minutes => sampledAt - minutes * minute;
+  // In a concurrent segment deltaFraction is the local share only.
+  fiveHour.recentSegments = [
+    { kind: 'self', startMs: ago(35), endMs: ago(4), deltaFraction: .06, requests: 34, tokens: 5_100_000,
+      concurrent: true, otherSplitFraction: fiveHour.concurrentSplitOther },
+    { kind: 'other', startMs: ago(50), endMs: ago(35), deltaFraction: fiveHour.idleOtherFraction, requests: 0, tokens: 0 },
+    { kind: 'self', startMs: ago(80), endMs: ago(50), deltaFraction: .05, requests: 22, tokens: 3_300_000 }
   ];
-  return {email:`demo-${index}@example.invalid`,alias:`演示账号 ${String.fromCharCode(64+index)}`,
-    monthlyFee:[99,69,49,39][index-1],renewDate:'2026-12-20',daysToRenew:20,isActive:active,lastAtMs:now,
-    pools:[{pool:'gemini',poolLabel:'Gemini',weekly,fiveHour,previousWeeklies:[
-      {cycleStartMs:now-9*day,resetTimeMs:now-2*day,remainingFraction:.12,selfFraction:.42,otherFraction:.36,untrackedInitialFraction:.1,unknownFraction:0,cycleLocalRequests:580},
-      {cycleStartMs:now-16*day,resetTimeMs:now-9*day,remainingFraction:.24,selfFraction:.31,otherFraction:.4,untrackedInitialFraction:.05,unknownFraction:0,cycleLocalRequests:462}
-    ]},
-    {pool:'claude',poolLabel:'Claude / GPT',weekly:quota('weekly',claudeRemaining,0,1-claudeRemaining,0,claudeRemaining===1?null:now+3*day+8*hour),fiveHour:quota('5h',1,0,0),previousWeeklies:[]}]};
+  return {
+    email: `demo-${index}@example.invalid`, alias: `演示账号 ${String.fromCharCode(64 + index)}`,
+    monthlyFee: [99, 69, 49, 39][index - 1], renewDate: '2026-12-20', daysToRenew: 20,
+    isActive: index === 1, lastAtMs: sampledAt,
+    pools: [
+      { pool: 'gemini', poolLabel: 'Gemini', weekly, fiveHour, previousWeeklies: [
+        previousWeek(1, { self: .42, concurrent: .12, idle: .24, initial: .1, requests: 580, tokens: 89_400_000 }),
+        previousWeek(2, { self: .31, concurrent: .14, idle: .26, unknown: .05, requests: 462, tokens: 67_900_000 })
+      ] },
+      { pool: 'claude', poolLabel: 'Claude / GPT',
+        weekly: quota('weekly', now + 3 * day + 8 * hour, sampledAt, { ...claude, requests: 47, tokens: 6_300_000 }),
+        fiveHour: quota('5h', now + 4 * hour, sampledAt, {}), previousWeeklies: [] }
+    ]
+  };
 }
-const report={generatedAtMs:now,activeEmail:'demo-1@example.invalid',accounts:[account(1,.724,1,true),account(2,.54,.83),account(3,.32,.62),account(4,.61,.95)]};
+
+const accounts = [
+  account(1, { self: .16, concurrent: .044, idle: .072 }, { self: .05, concurrent: .02, idle: .03 }),
+  account(2, { self: .18, concurrent: .07, idle: .15, initial: .06 }, { self: .07, concurrent: .04, idle: .06 }),
+  // Both pools must be stale for the built-in account stripes, even with Claude / GPT expanded.
+  account(3, { self: .28, concurrent: .12, idle: .20, unknown: .08 }, { self: .15, concurrent: .09, idle: .14 }, now - 45 * minute),
+  account(4, { self: .17, concurrent: .08, idle: .14 }, { self: .02, concurrent: .01, idle: .02 })
+];
+const report = {
+  generatedAtMs: now, activeEmail: accounts[0].email, accounts,
+  publicReset: {
+    state: 'fresh', checkedAt: now - minute, scheduled: null, watch: null,
+    latest: { type: 'reset', scope: 'Gemini · 演示数据', at: weeklyReset - 7 * day, text: '合成示例，不代表真实公告' }
+  }
+};
 const html=readFileSync(join(root,'dist/app.html'),'utf8');
 const out=join(root,'.preview');mkdirSync(out,{recursive:true});
 for(const theme of ['light','dark']){
@@ -46,7 +85,7 @@ for(const theme of ['light','dark']){
   });
   document.addEventListener('DOMContentLoaded',()=>{document.querySelector('#toggleOverviewExtra')?.click()});
   </script>
-  <style>*,*::before,*::after{transition:none!important;animation:none!important}.panel-heading::after{content:'演示数据 · 非真实账号';margin-left:auto;font-size:12px;font-weight:400;color:var(--quota-text-secondary);letter-spacing:.02em}body{margin:0}.panel-heading{padding-right:28px}</style>`;
+  <style>*,*::before,*::after{transition:none!important;animation:none!important}</style>`;
   writeFileSync(join(out,`dashboard-${theme}.html`),html.replace('<head>','<head>'+bootstrap));
 }
 console.log('Created two synthetic demo pages in .preview/. No real account data was read.');

@@ -20,6 +20,24 @@ function snapshot(f, buckets, sampledAtMs = f.now) {
 }
 const full = bucketId => ({bucketId, remainingFraction: 1, resetTimeMs: null});
 
+test('provisional readings beat older account snapshots and stay replaceable', t => {
+  const f = fixture(t), resetTimeMs = f.now + 600_000, bucketId = 'gemini-weekly';
+  snapshot(f, [{ bucketId, resetTimeMs, remainingFraction: .8 }], f.now - 60_000);
+  const cp = { atMs: f.now - 120_000, fraction: .99, observedRequests: 0, observedTokens: 0, observedCost: 0 };
+  const read = fraction => {
+    writeFileSync(join(f.powertoolsDir, 'quota-samples.json'), JSON.stringify([{
+      id: 'new@example.test::' + bucketId, resetTimeMs, checkpoints: [cp],
+      pendingCheckpoint: { ...cp, atMs: f.now, fraction }
+    }]));
+    return buildQuotaReport(f).accounts[0].pools[0].weekly;
+  };
+  assert.equal(read(.95).remainingFraction, .95);
+  assert.equal(read(.96).remainingFraction, .96);
+  const cycle = Object.values(JSON.parse(readFileSync(join(f.ledgerDir, 'ledger.json'))).cycles)[0];
+  assert.equal(cycle.points.length, 1);
+  assert.equal(cycle.pending.fraction, .96);
+});
+
 test('full Claude/GPT quotas without reset/history are visible, not fabricated ledger cycles', t => {
   const f = fixture(t); snapshot(f, [full('3p-weekly'), full('3p-5h')]);
   const report = buildQuotaReport(f), a = report.accounts[0], p = a.pools[0];

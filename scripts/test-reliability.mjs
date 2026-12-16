@@ -86,6 +86,24 @@ test('failed archive/report never acknowledges mtime; new mtime during operation
   guard.run(()=>{mtime=3;});assert.equal(guard.check(),true);
 });
 
+test('unchanged inputs skip the writer lock and timeline-only updates still archive', t => {
+  const f = fixture(t);
+  sample(f, [{ fraction: .9 }]);
+  const first = syncLedger(f);
+  const original = readFileSync(first.ledgerPath, 'utf8');
+  withLedgerLock(first.ledgerPath, () => {
+    const next = syncLedger({ ...f, now: f.now + 1000 });
+    assert.equal(next.touchedCycles, 0);
+    assert.equal(readFileSync(first.ledgerPath, 'utf8'), original);
+  });
+  writeFileSync(join(f.powertoolsDir, 'account-timeline.json'),
+    JSON.stringify([{ email: 'active@example.test', sinceMs: f.now }]));
+  const next = syncLedger(f);
+  assert.equal(next.ledger.activeEmail, 'active@example.test');
+  assert.deepEqual(next.ledger.cycles, first.ledger.cycles);
+  assert.equal(Object.keys(syncLedger({ ...f, now: f.now + 40 * 86400000 }).ledger.cycles).length, 0);
+});
+
 test('concurrent metadata saves and sample archival preserve every writer',async t=>{
   const f=fixture(t);
   const children=Array.from({length:10},(_,i)=>worker(`

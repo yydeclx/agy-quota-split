@@ -18,5 +18,9 @@ account-timeline.json
 ledger.json
 ledger.json.locks/
 native-status.json
+public-reset-cache.json
+public-reset-cache.json.locks/
+weekly-activation.json
+weekly-activation.json.locks/
 .DS_Store
 Thumbs.db

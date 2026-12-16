@@ -22,6 +22,7 @@ export function createNativeTransport(config) {
     async connect(){send({method:'ready'});},
     getHostContext(){return {};},
     notifyRendered({editing=false}={}){send({method:'rendered',editing});},
+    openLink({url}){send({method:'openResetLink',url});},
     callServerTool({name,arguments:args}) {
       return new Promise((resolve,reject)=>{
         const id=`${Date.now()}-${++sequence}`;

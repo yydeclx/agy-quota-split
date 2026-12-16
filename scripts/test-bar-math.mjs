@@ -211,7 +211,7 @@ for (const window of ['weekly', '5h']) {
   });
 
   for (const rebound of [false, true]) {
-    test(`${window}: calibrated concurrent split preserves proportions${rebound ? ' after bounce' : ''}`, t => {
+    test(`${window}: sparse counter concurrent split preserves proportions${rebound ? ' after bounce' : ''}`, t => {
       // Three clean 1% / $1 steps establish 100 USD per fraction.
       // Next 20% / $1 step must split into 1% self and 19% concurrent other.
       const points = [point(1), point(.99, 1, 100, 1), point(.98, 2, 200, 2),

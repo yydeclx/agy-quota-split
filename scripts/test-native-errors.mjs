@@ -40,6 +40,24 @@ async function load(name, dependencies, globals = {}) {
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(setImmediate); };
 const target = id => ({ id, url: 'https://localhost:1234/app', webSocketDebuggerUrl: `ws://localhost/${id}` });
 
+test('discover loopback HTTP and HTTPS desktop pages only', async () => {
+  const pages = ['http://127.0.0.1:63413/c/test', 'https://localhost:1234/app', 'http://[::1]:1234/',
+    'https://example.org/', 'http://127.0.0.1.example.org/', 'http://example.org@localhost/',
+    'file://localhost/path', 'data:text/html,test', 'bad'].map(url => ({ type: 'page', url }));
+  pages.push({ type: 'iframe', url: pages[0].url });
+  const api = await load('native-cdp', {
+    'node:fs/promises': { readFile: async () => '55555\r\n/devtools/browser/test' },
+    'node:path': { join: path.join }, 'node:os': { homedir: () => '/virtual' },
+  }, {
+    process: { env: {} }, AbortSignal,
+    fetch: async url => {
+      assert.equal(url, 'http://127.0.0.1:55555/json/list');
+      return { ok: true, json: async () => pages };
+    },
+  });
+  assert.deepEqual(await api.discoverTargets(), pages.slice(0, 3));
+});
+
 async function hostFixture(t, options = {}) {
   const state = {
     targets: [target('a')], clients: [], statuses: [], intervals: new Set(), stamp: 1,
@@ -51,6 +69,7 @@ async function hostFixture(t, options = {}) {
       readFileSync(file) {
         const name = path.basename(file);
         if (state.readFailure === name) throw new Error(`read failed: ${name}`);
+        if (name === 'plugin.json') return JSON.stringify({ version: '1.5.0' });
         if (name === 'native-ui.mjs') return 'globalThis.__fixtureConfig = __QUOTA_SPLIT_CONFIG__';
         if (name === 'app.html') return '<html>fixture</html>';
         if (name === 'logo-toolbar.svg') return '<svg/>';
@@ -107,6 +126,12 @@ async function hostFixture(t, options = {}) {
           },
           async evaluate(expression, contextId) {
             client.calls.push({ expression, contextId });
+            if (expression.includes('window.electronNative')) {
+              return vm.runInNewContext(expression, {
+                location: { origin: state.pageOrigin }, window: { electronNative: state.desktop },
+                document: { querySelector: selector => state.toolbar && selector.includes('titlebar-more-actions') },
+              });
+            }
             if (expression.startsWith('globalThis.__fixtureConfig')) {
               client.config = JSON.parse(expression.split(' = ')[1]);
               if (state.evaluateGate) await state.evaluateGate;
@@ -146,6 +171,30 @@ async function hostFixture(t, options = {}) {
     get status() { return state.statuses.at(-1); },
   };
 }
+
+test('HTTP startup waits for the desktop toolbar and reattaches after a local port change', async t => {
+  const page = { ...target('a'), url: 'http://127.0.0.1:1234/c/test' };
+  const f = await hostFixture(t, { targets: [page], pageOrigin: 'http://127.0.0.1:1234', toolbar: true });
+  assert.equal(f.status.connections, 0);
+  f.state.desktop = {};
+  f.state.toolbar = false;
+  await f.tick();
+  f.state.toolbar = true;
+  f.state.pageOrigin = 'http://127.0.0.1:5678';
+  await f.tick();
+  assert.equal(f.state.reportCalls, 0);
+  assert.ok(f.state.clients.every(c => c.closes === 1 && !c.calls.some(call => call.method)));
+  f.state.pageOrigin = new URL(page.url).origin;
+  await f.tick();
+  assert.equal(f.status.connections, 1);
+  const previous = f.state.clients.at(-1);
+  assert.equal(previous.config.origin, f.state.pageOrigin);
+  page.url = f.state.pageOrigin = 'http://127.0.0.1:5678';
+  await f.tick();
+  assert.equal(previous.closes, 1);
+  assert.equal(f.state.clients.at(-1).config.origin, f.state.pageOrigin);
+  assert.equal(f.status.connections, 1);
+});
 
 for (const file of ['native-ui.mjs', 'app.html', 'logo-toolbar.svg']) {
   test(`attach closes socket when reading ${file} fails`, async t => {

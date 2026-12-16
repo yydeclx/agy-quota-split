@@ -21,9 +21,16 @@ export function quotaBreakdown(item) {
 export function reconcileQuota(item, remainingFraction = item.remainingFraction) {
   const parts = quotaBreakdown({ ...item, remainingFraction });
   if (!parts) return item;
+  const concurrent = Math.min(parts.other, nonnegative(item.concurrentSplitOther) * parts.scale);
+  const confidence = item.selfConfidenceRange;
   const result = { ...item, remainingFraction: parts.remaining, totalUsedFraction: parts.used,
     selfFraction: parts.self, otherFraction: parts.other, untrackedInitialFraction: parts.initial,
-    unknownFraction: parts.unknown, concurrentSplitOther: nonnegative(item.concurrentSplitOther) * parts.scale,
+    unknownFraction: parts.unknown, concurrentSplitOther: concurrent, idleOtherFraction: parts.other - concurrent,
+    selfConfidenceRange: confidence ? {
+      lowFraction: Math.min(parts.self, nonnegative(confidence.lowFraction) * parts.scale),
+      midFraction: parts.self,
+      highFraction: Math.max(parts.self, Math.min(parts.self + concurrent, nonnegative(confidence.highFraction) * parts.scale))
+    } : null,
     recentSegments: (item.recentSegments || []).map(seg => ({ ...seg,
       deltaFraction: seg.deltaFraction * parts.scale,
       otherSplitFraction: nonnegative(seg.otherSplitFraction) * parts.scale,
