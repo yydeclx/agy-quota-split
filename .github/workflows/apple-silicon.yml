@@ -1,0 +1,67 @@
+name: Verify Apple Silicon release
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          architecture: arm64
+      - name: Check architecture, build and run regression tests
+        run: |
+          set -eu
+          sw_vers
+          uname -m
+          test "$(uname -m)" = arm64
+          node -p 'process.platform + " " + process.arch + " " + process.version'
+          test "$(node -p 'process.arch')" = arm64
+          npm ci
+          npm test
+      - name: Build and extract the exact release archives
+        run: |
+          set -eu
+          python3 scripts/package-release.py
+          cd "release/v$(node -p 'require("./plugin.json").version')"
+          shasum -a 256 -c SHA256SUMS.txt
+          dest="$RUNNER_TEMP/解压 macOS"
+          ditto -x -k ./*-macos-arm64.zip "$dest"
+          test -x "$dest/agy-quota-split/Install.command"
+          test -x "$dest/agy-quota-split/Check.command"
+          echo "QUOTA_SPLIT_MAC_BUNDLE=$dest/agy-quota-split" >> "$GITHUB_ENV"
+      - name: Verify packaged MCP and overlay in an isolated Chrome profile
+        env:
+          QUOTA_SPLIT_TEST_CHROME: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+        run: |
+          set -eu
+          test -x "$QUOTA_SPLIT_TEST_CHROME"
+          node --test scripts/test-macos.mjs
+      - name: Verify the Apple Silicon runtime from the official Antigravity 2.41.1 disk image
+        run: |
+          set -eu
+          image="$RUNNER_TEMP/Antigravity.dmg"
+          mount="$RUNNER_TEMP/Antigravity-verify"
+          curl --fail --location --silent --show-error --retry 2 --max-time 180 \
+            'https://storage.googleapis.com/antigravity-public/antigravity-hub/2.41.1-6030960702128128/darwin-arm/Antigravity.dmg' -o "$image"
+          echo "24a9764c09b053d71d9c43239430dd12d8064550eb94d5cc29f4f8a2f239d3ea  $image" | shasum -a 256 -c -
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          codesign --verify --strict "$mount/Antigravity.app"
+          export MAC_TEST_ELECTRON="$mount/Antigravity.app/Contents/MacOS/Antigravity"
+          ELECTRON_RUN_AS_NODE=1 "$MAC_TEST_ELECTRON" -p 'JSON.stringify({platform:process.platform,arch:process.arch,node:process.versions.node,electron:process.versions.electron})'
+          node --test --test-name-pattern='Installed MCP boots' scripts/test-macos.mjs
+      - name: Keep only the tested plugin builds and their checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-plugin
+          path: |
+            release/v*/*.zip
+            release/v*/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
