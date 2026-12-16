@@ -6,8 +6,8 @@
 
 **在 Antigravity 里，看清多个账号的剩余额度与消耗变化。**
 
-[![Version](https://img.shields.io/badge/version-1.5.0-2563eb)](https://github.com/yydeclx/agy-quota-split/releases/tag/v1.5.0)
-![Platform](https://img.shields.io/badge/platform-Windows-64748b)
+[![Version](https://img.shields.io/badge/version-1.6.0-2563eb)](https://github.com/yydeclx/agy-quota-split/releases/tag/v1.6.0)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20Apple%20Silicon-64748b)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
 
 [安装使用](#安装使用) · [数据与归因](#数据与归因) · [隐私](#隐私) · [English](README_EN.md)
@@ -17,7 +17,7 @@
 > **Antigravity 专用插件，需要先安装并启用 [Agy PowerTools](https://github.com/WhiteBr1ck/agy-powertools)。**
 > 本插件从 PowerTools 生成的本地文件读取额度，不直接请求 Google 的额度服务。停用 PowerTools 后，只能查看已保存的数据，无法获得新的额度。
 
-这是一个社区项目，与 Google、Antigravity 官方及 PowerTools 官方没有隶属关系。当前验证环境为 **Windows + Antigravity 桌面端 + PowerTools 2.20.7 + Node.js 24**，其他平台未验证。
+这是一个独立社区项目，与 Google、Antigravity 官方及 PowerTools 官方没有隶属关系。提供 [Apple 芯片 Mac 安装包](https://github.com/yydeclx/agy-quota-split/releases/download/v1.6.0/agy-quota-split-v1.6.0-macos-arm64.zip) 和 [Windows 安装包](https://github.com/yydeclx/agy-quota-split/releases/download/v1.6.0/agy-quota-split-v1.6.0.zip)。
 
 ## 界面预览
 
@@ -45,7 +45,21 @@ Claude / GPT 的总览行默认折叠，可通过右上角按钮展开。展示�
 
 ## 安装使用
 
-### 1. 准备环境
+### Mac · Apple Silicon
+
+1. 打开一次 [Antigravity 桌面端](https://antigravity.google/download)，安装并启用 [Agy PowerTools](https://github.com/WhiteBr1ck/agy-powertools)。登录后确认 PowerTools 能读到额度，再按 **⌘Q** 完全退出 Antigravity
+2. 下载并解压 [Mac ARM64 版 ZIP](https://github.com/yydeclx/agy-quota-split/releases/download/v1.6.0/agy-quota-split-v1.6.0-macos-arm64.zip)。进入 `agy-quota-split` 文件夹，双击 **Install.command**
+3. 打开 Antigravity。点击右上角双环图标或在侧栏打开「拼车额度」。双击 **Check.command** 可查看最近一次有效采样时间、账本同步和浮层连接状态
+
+安装包内置前端，无需 npm、Rosetta 或管理员权限。启动时优先使用 Antigravity 的 `agy-node`，也能使用本机 ARM64 Node.js 22.13 及以上版本。若提示未找到运行时，请先启动一次 Antigravity，或安装 [Node.js 24 LTS](https://nodejs.org/) 的 macOS ARM64 版。Intel Mac 不适用此包。
+
+下载的是社区脚本包，未做 Apple 公证。如果双击受限，请先核对 [SHA256SUMS.txt](https://github.com/yydeclx/agy-quota-split/releases/download/v1.6.0/SHA256SUMS.txt) 并检查脚本来源。在终端输入 `/bin/sh `（末尾留空格），将解压后的 `Install.command` 拖入终端并回车。无需关闭系统安全保护。
+
+安装器将程序放入 `~/.gemini/config/plugins/agy-quota-split`，仅合并本插件的启用设置。升级会将被替换的程序或原配置备份到 `~/.gemini/config/plugin_backups/agy-quota-split/`，其中可能含私人设置，请勿分享。账本单独保存，升级时保留。卸载时先在客户端停用插件，退出后移除该程序目录即可。
+
+**没有图标或采样未更新**  先在 PowerTools 查看额度是否刷新。右上角浮层依赖 PowerTools 已配置的本机调试端口，沿用它的启动方式。默认读取 `~/Library/Application Support/Antigravity/DevToolsActivePort`，支持 `ANTIGRAVITY_USER_DATA_DIR`、`ANTIGRAVITY_CDP_PORT_FILE` 和 `AGY_BROWSER_ACTIVE_PORT_FILE`。只有浮层未连接时，仍可从 MCP 侧栏查看。自检显示的时间是本机最近一次有效采样时间，旧采样不能证明远端刚刚更新。
+
+### Windows · 准备环境
 
 1. 安装 Antigravity 桌面客户端
 2. 按 [PowerTools 官方仓库](https://github.com/WhiteBr1ck/agy-powertools)的说明安装并启用它，确认它已经可以读取账号额度
@@ -53,9 +67,9 @@ Claude / GPT 的总览行默认折叠，可通过右上角按钮展开。展示�
 
 右上角浮层需要 Antigravity 已启用本机调试端口（启动参数 `--remote-debugging-port=0`）。请沿用 PowerTools 已配置的客户端启动方式；本插件不会修改客户端安装文件，也不会自动修改快捷方式。端口不可用时，标准 MCP 侧边栏入口仍可独立展示数据。
 
-### 2. 安装发布包（推荐）
+### Windows · 安装发布包
 
-1. 在 [v1.5.0 发布页](https://github.com/yydeclx/agy-quota-split/releases/tag/v1.5.0) 下载 `agy-quota-split-v1.5.0.zip`
+1. 下载 [agy-quota-split-v1.6.0.zip](https://github.com/yydeclx/agy-quota-split/releases/download/v1.6.0/agy-quota-split-v1.6.0.zip)
 2. 解压，将其中的 `agy-quota-split` 文件夹放到：
 
    ```text
@@ -75,7 +89,7 @@ Claude / GPT 的总览行默认折叠，可通过右上角按钮展开。展示�
 
 ### 从源码安装
 
-以下命令用于首次安装；目标目录已经存在时不要覆盖，请先备份代码并关闭客户端。
+在 Apple 芯片 Mac 上，将仓库克隆到插件目录以外的工作目录，依次执行 `npm ci`、`npm run build`、`/bin/sh Install.command`。以下命令用于 Windows 首次安装，已有插件时先备份代码并关闭客户端。
 
 ```powershell
 $pluginDir = Join-Path $HOME '.gemini/config/plugins/agy-quota-split'
@@ -90,7 +104,7 @@ npm run build
 ### 日常使用与启动
 
 - 点击侧边栏「插件 → 拼车额度」，或右上角的双环图标打开面板
-- 插件启用后由 Antigravity 的 MCP 服务启动；无需每次手动运行脚本。**随 Antigravity 启动，不是独立的 Windows 开机服务**
+- **插件随 Antigravity 的 MCP 服务启动**，无需每次手动运行安装脚本
 - 可见面板每分钟刷新；MCP 服务启动时归档，运行期间每 5 秒检查采样和账号时间线，输入变化后归档。关闭 Antigravity 后不承诺后台持续采集
 - “刷新”是重新读取本地数据，不会强制 PowerTools 立即查询远端额度
 
@@ -115,7 +129,7 @@ npm run build
 3. 结合本机反复出现的成本与扣减比例，分别校准每个账号的额度池，并用同期读数估算周额度与 5 小时窗口的换算比例。新采样到达后自动重算，优先使用稳定的本机记录
 4. 按请求完成时间匹配预扣、延迟扣费和退款。换算比例稳定后，用 5 小时记录核对跨采样段的周扣费，保留有证据支持的并发和空窗消耗。跨长时段调整时，需同时找到本机请求记录和可分配的周扣费差额。5 小时用量不会叠加到周用量里
 
-下表为 v1.5.0 使用的 [Gemini API 标准价格](https://ai.google.dev/gemini-api/docs/pricing)和 2026-12-12 的公开实测参考。前三个价格列单位均为美元／百万 Token，最后一列是对 API 等值成本的额外权重。
+下表为当前版本使用的 [Gemini API 标准价格](https://ai.google.dev/gemini-api/docs/pricing)和 2026-12-12 的公开实测参考。前三个价格列单位均为美元／百万 Token，最后一列是对 API 等值成本的额外权重。
 
 | 模型 | 输入 | 缓存读取 | 输出 | 额度权重 |
 | --- | ---: | ---: | ---: | ---: |
@@ -165,11 +179,10 @@ PowerTools 默认数据目录为 `~/.gemini/antigravity/plugin_data/agy-powertoo
 ```powershell
 npm ci
 npm test
-npm run build
 npm run demo
 ```
 
-`npm test` 使用临时目录和模拟连接，覆盖模型权重、延迟扣费、并发与空窗、额度守恒、快照顺序、异常计数、账本锁、桥接错误清理、重置通知及三项展示。实际 Antigravity 界面交互另行验收。
+`npm test` 先构建面板，再用临时目录和合成数据验证归因、账本、连接、安装升级与后台归档。运行 `python3 scripts/package-release.py` 可生成两份 ZIP 及校验文件。维护者可手动运行 [Apple Silicon 验证](https://github.com/yydeclx/agy-quota-split/actions/workflows/apple-silicon.yml)，用 ARM64 运行器解压安装、调用 Antigravity 的内置运行时，并在隔离的 Chrome 模拟工具栏里检查浮层。此测试不登录个人账号。
 
 `npm run demo` 生成 `.preview/` 下的演示页面，只使用仓库中的合成数据。需要手动检查真实客户端时，`npm run sync` 会更新已打开的本插件面板；它不会替代服务端重启。
 

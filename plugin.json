@@ -1,7 +1,7 @@
 {
   "name": "agy-quota-split",
   "displayName": "拼车额度",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Antigravity 专用，依赖 Agy PowerTools。按模型和本机用量校准周额度与 5 小时消耗，估算本人消耗、并发他人和空窗他人，支持多账号总览与重置提醒。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

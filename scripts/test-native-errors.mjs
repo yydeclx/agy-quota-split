@@ -1,14 +1,17 @@
 // Run with: node scripts/test-native-errors.mjs
-// Only the two source files are read. All engine, filesystem, network and timer
-// dependencies inside the modules under test are replaced in an isolated VM.
+// CDP and host tests use an isolated VM. Only the mutex tests use real child
+// processes and private temporary directories. No user profile or desktop is used.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { test } from 'node:test';
+import { acquireNativeMutex } from '../src/native-platform.mjs';
 
 if (!vm.SourceTextModule) {
   const run = spawnSync(process.execPath, ['--experimental-vm-modules', fileURLToPath(import.meta.url)], {
@@ -40,28 +43,233 @@ async function load(name, dependencies, globals = {}) {
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(setImmediate); };
 const target = id => ({ id, url: 'https://localhost:1234/app', webSocketDebuggerUrl: `ws://localhost/${id}` });
 
-test('discover loopback HTTP and HTTPS desktop pages only', async () => {
-  const pages = ['http://127.0.0.1:63413/c/test', 'https://localhost:1234/app', 'http://[::1]:1234/',
-    'https://example.org/', 'http://127.0.0.1.example.org/', 'http://example.org@localhost/',
-    'file://localhost/path', 'data:text/html,test', 'bad'].map(url => ({ type: 'page', url }));
-  pages.push({ type: 'iframe', url: pages[0].url });
+async function discoveryFixture(platform = 'darwin', env = {}) {
+  const windows = platform === 'win32';
+  const state = { stats: [], regular: true, reads: [], requests: [], file: '55555\r\n/devtools/browser/test', targets: [], status: 200 };
   const api = await load('native-cdp', {
-    'node:fs/promises': { readFile: async () => '55555\r\n/devtools/browser/test' },
-    'node:path': { join: path.join }, 'node:os': { homedir: () => '/virtual' },
+    'node:fs/promises': {
+      async stat(file) {
+        state.stats.push(file);
+        if (state.statError) throw state.statError;
+        return { isFile: () => state.regular };
+      },
+      async readFile(file) {
+        state.reads.push(file);
+        if (state.file instanceof Error) throw state.file;
+        return state.file;
+      },
+    },
+    'node:path': { join: (windows ? path.win32 : path.posix).join },
+    'node:os': { homedir: () => windows ? 'C:\\Users\\test' : '/Users/test' },
   }, {
-    process: { env: {} }, AbortSignal,
-    fetch: async url => {
-      assert.equal(url, 'http://127.0.0.1:55555/json/list');
-      return { ok: true, json: async () => pages };
+    process: { platform, env }, AbortSignal,
+    fetch: async (url, options) => {
+      state.requests.push(url);
+      assert.equal(options.redirect, 'error');
+      assert.ok(options.signal instanceof AbortSignal);
+      return { ok: state.status === 200, status: state.status, json: async () => state.targets };
     },
   });
+  return { api, state };
+}
+
+test('macOS and Windows use the exact Antigravity profile or an explicit local override', async () => {
+  for (const [platform, env, expected] of [
+    ['darwin', { APPDATA: '/ignored' }, '/Users/test/Library/Application Support/Antigravity/DevToolsActivePort'],
+    ['darwin', { ANTIGRAVITY_USER_DATA_DIR: '/Volumes/磁盘/Profile A' }, '/Volumes/磁盘/Profile A/DevToolsActivePort'],
+    ['win32', {}, 'C:\\Users\\test\\AppData\\Roaming\\Antigravity\\DevToolsActivePort'],
+    ['win32', { APPDATA: 'D:\\Roaming' }, 'D:\\Roaming\\Antigravity\\DevToolsActivePort'],
+    ['win32', { APPDATA: 'D:\\Roaming', ANTIGRAVITY_USER_DATA_DIR: 'E:\\Custom' }, 'E:\\Custom\\DevToolsActivePort'],
+  ]) {
+    const { api, state } = await discoveryFixture(platform, env);
+    await api.listDebugTargets();
+    assert.deepEqual(state.reads, [expected]);
+    assert.deepEqual(state.requests, ['http://127.0.0.1:55555/json/list']);
+  }
+});
+
+for (const [platform, profile, primary, legacy] of [
+  ['darwin', '/Users/test/profile', '/Users/test/自定义 CDP/Port', '/tmp/legacy.port'],
+  ['win32', 'D:\\Profile', 'E:\\自定义 CDP\\Port', 'C:/Profiles/legacy.port'],
+]) {
+  test(platform + ' follows PowerTools port file precedence before the profile directory', async () => {
+    const env = { ANTIGRAVITY_CDP_PORT_FILE: primary, AGY_BROWSER_ACTIVE_PORT_FILE: legacy, ANTIGRAVITY_USER_DATA_DIR: profile };
+    const { api, state } = await discoveryFixture(platform, env);
+    await api.listDebugTargets();
+    env.ANTIGRAVITY_CDP_PORT_FILE = '';
+    state.file = '43210\n/devtools/browser/legacy';
+    await api.discoverTargets();
+    delete env.AGY_BROWSER_ACTIVE_PORT_FILE;
+    state.file = '12345';
+    await api.listDebugTargets();
+    const paths = platform === 'win32' ? path.win32 : path.posix;
+    assert.deepEqual(state.stats, [primary, legacy]);
+    assert.deepEqual(state.reads, [primary, legacy, paths.join(profile, 'DevToolsActivePort')]);
+    assert.deepEqual(state.requests, [55555, 43210, 12345].map(port => 'http://127.0.0.1:' + port + '/json/list'));
+  });
+
+  test(platform + ' rejects unsafe explicit files without probing any path or port', async () => {
+    const env = { ANTIGRAVITY_USER_DATA_DIR: profile };
+    const { api, state } = await discoveryFixture(platform, env);
+    const invalid = ['../port', 'https://example.org/port', 'file:///tmp/port', '//server/share/port',
+      '\\\\server\\share\\port', '\\\\?\\UNC\\server\\port', '\\\\.\\pipe\\test',
+      primary + '\0bad', primary + '\n', profile + '/', profile + '/..'];
+    if (platform === 'win32') invalid.push('C:port', '\\port', 'C:\\port:stream', 'C:\\bad*name');
+    for (const file of invalid) {
+      env.ANTIGRAVITY_CDP_PORT_FILE = file;
+      env.AGY_BROWSER_ACTIVE_PORT_FILE = legacy;
+      await assert.rejects(api.listDebugTargets(), /Invalid local Antigravity CDP port file/);
+      delete env.ANTIGRAVITY_CDP_PORT_FILE;
+      env.AGY_BROWSER_ACTIVE_PORT_FILE = file;
+      await assert.rejects(api.discoverTargets(), /Invalid local Antigravity CDP port file/);
+    }
+    assert.deepEqual([state.stats, state.reads, state.requests], [[], [], []]);
+  });
+
+  test(platform + ' missing, special or malformed port files never fall back to another profile', async () => {
+    const env = { ANTIGRAVITY_CDP_PORT_FILE: primary, AGY_BROWSER_ACTIVE_PORT_FILE: legacy, ANTIGRAVITY_USER_DATA_DIR: profile };
+    const { api, state } = await discoveryFixture(platform, env);
+    state.statError = new Error('missing explicit port file');
+    await assert.rejects(api.discoverTargets(), /missing explicit port file/);
+    state.statError = null;
+    state.regular = false;
+    await assert.rejects(api.listDebugTargets(), /Invalid local Antigravity CDP port file/);
+    state.regular = true;
+    state.file = 'http://example.org:9222';
+    await assert.rejects(api.listDebugTargets(), /Invalid local debug port/);
+    assert.deepEqual(state.stats, [primary, primary, primary]);
+    assert.deepEqual(state.reads, [primary]);
+    assert.deepEqual(state.requests, []);
+  });
+}
+
+test('relative, network and device profiles never reach the filesystem or network', async () => {
+  for (const platform of ['darwin', 'win32']) {
+    for (const dir of ['../test', 'file:///tmp/profile', 'https://example.org', '//server/share', '\\\\server\\share', '\\\\.\\pipe\\test']) {
+      const { api, state } = await discoveryFixture(platform, { ANTIGRAVITY_USER_DATA_DIR: dir });
+      await assert.rejects(api.listDebugTargets(), /local Antigravity user data directory/);
+      assert.deepEqual([state.reads, state.requests], [[], []]);
+    }
+  }
+});
+
+test('missing or malformed port never triggers a scan and recovery rereads the same file', async () => {
+  const { api, state } = await discoveryFixture('darwin', { ANTIGRAVITY_USER_DATA_DIR: '/local/profile' });
+  state.file = new Error('missing file');
+  await assert.rejects(api.discoverTargets(), /missing file/);
+  for (const invalid of ['', '\n54321', '0', '-1', '65536', '1.2', '3e3', '0xff', 'localhost:9222']) {
+    state.file = invalid;
+    await assert.rejects(api.listDebugTargets(), /Invalid local debug port/);
+  }
+  assert.equal(state.requests.length, 0);
+  state.file = '65535\n/devtools/browser/fake';
+  await api.discoverTargets();
+  state.file = '1';
+  await api.listDebugTargets();
+  assert.deepEqual(state.requests, ['http://127.0.0.1:65535/json/list', 'http://127.0.0.1:1/json/list']);
+  assert.ok(state.reads.every(file => file === '/local/profile/DevToolsActivePort'));
+});
+
+test('CDP rejects redirects and unexpected list responses', async () => {
+  const { api, state } = await discoveryFixture();
+  state.status = 302;
+  await assert.rejects(api.listDebugTargets(), /Debug discovery: 302/);
+  state.status = 200;
+  state.targets = { bad: true };
+  await assert.rejects(api.discoverTargets(), /Invalid local debug target list/);
+  assert.equal(state.requests.length, 2);
+});
+
+test('listDebugTargets preserves raw iframes, discoverTargets requires a loopback page and socket', async () => {
+  const { api, state } = await discoveryFixture();
+  const pages = ['http://127.0.0.1:63413/c/test', 'https://localhost:1234/app', 'http://[::1]:1234/',
+    'https://example.org/', 'http://127.0.0.1.example.org/', 'http://example.org@localhost/',
+    'file://localhost/path', 'data:text/html,test', 'bad'].map((url, i) => ({ ...target(String(i)), type: 'page', url }));
+  pages.push({ ...pages[0], type: 'iframe', url: 'blob:https://localhost:1234/fixture' },
+    { ...pages[0], webSocketDebuggerUrl: 'ws://example.org/page' },
+    { ...pages[0], webSocketDebuggerUrl: 'ws://user@localhost/page' },
+    { ...pages[0], webSocketDebuggerUrl: 'http://localhost/page' }, null);
+  state.targets = pages;
+  assert.equal(await api.listDebugTargets(), pages);
   assert.deepEqual(await api.discoverTargets(), pages.slice(0, 3));
 });
+
+// Exercise the actual non-Windows lock on every OS and the real named pipe on Windows.
+for (const platform of process.platform === 'win32' ? ['darwin', 'win32'] : ['darwin']) {
+  test(platform + ' mutex elects a single owner and survives abrupt termination and clean handoff', async t => {
+    const ledger = mkdtempSync(path.join(tmpdir(), 'agy-native-' + '长目录'.repeat(12) + '-'));
+    const lockFile = path.join(ledger, '.native-overlay.lock');
+    const children = [];
+    t.after(async () => {
+      await Promise.all(children.map(async child => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+      }));
+      rmSync(lockFile, { force: true });
+      rmdirSync(ledger);
+    });
+    assert.ok(Buffer.byteLength(ledger) > 103);
+    const moduleUrl = new URL('../src/native-platform.mjs', import.meta.url);
+    const code = `
+      import { acquireNativeMutex } from ${JSON.stringify(moduleUrl.href)};
+      let release;
+      process.on('message', async command => {
+        if (command === 'release') {
+          await release();
+          release = null;
+        } else {
+          release = await acquireNativeMutex(process.argv[1], process.argv[2]);
+        }
+        process.send(Boolean(release));
+      });
+      process.send('ready');
+    `;
+    const reply = async child => (await once(child, 'message', { signal: AbortSignal.timeout(8000) }))[0];
+    const ready = Array.from({ length: 4 }, () => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code, ledger, platform], {
+        windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      });
+      children.push(child);
+      return reply(child);
+    });
+    await Promise.all(ready);
+    async function elect() {
+      const claims = children.map(reply);
+      for (const child of children) child.send('claim');
+      const winners = (await Promise.all(claims)).flatMap((owned, i) => owned ? [children[i]] : []);
+      assert.equal(winners.length, 1);
+      return winners[0];
+    }
+    const owner = await elect();
+    const stamp = platform === 'darwin' && statSync(lockFile, { bigint: true }).mtimeNs;
+    for (let i = 0; i < 3; i++) assert.equal(await acquireNativeMutex(ledger, platform), null);
+    const exited = once(owner, 'exit');
+    owner.kill('SIGKILL');
+    await exited;
+    children.splice(children.indexOf(owner), 1);
+    const next = await elect();
+    const released = reply(next);
+    next.send('release');
+    assert.equal(await released, false);
+    const release = await acquireNativeMutex(ledger, platform);
+    assert.equal(typeof release, 'function');
+    try {
+      assert.equal(await acquireNativeMutex(platform === 'win32' ? ledger.toUpperCase() : ledger, platform), null);
+    } finally { await release(); }
+    if (platform === 'darwin') {
+      assert.deepEqual(readdirSync(ledger), ['.native-overlay.lock']);
+      assert.equal(statSync(lockFile).size, 0);
+      assert.equal(statSync(lockFile, { bigint: true }).mtimeNs, stamp);
+    } else assert.deepEqual(readdirSync(ledger), []);
+  });
+}
 
 async function hostFixture(t, options = {}) {
   const state = {
     targets: [target('a')], clients: [], statuses: [], intervals: new Set(), stamp: 1,
-    metaResult: { ok: true }, reportCalls: 0, metaCalls: 0, ...options,
+    metaResult: { ok: true }, reportCalls: 0, metaCalls: 0, acquisitions: 0, releases: 0, discoveries: 0, ...options,
   };
   const ledgerDir = path.resolve('virtual-native-errors-ledger');
   const api = await load('native-host', {
@@ -82,10 +290,16 @@ async function hostFixture(t, options = {}) {
         state.statuses.push(JSON.parse(value));
       },
     },
-    'node:net': { createServer: () => ({
-      once() {}, unref() {}, close() { state.mutexClosed = true; },
-      listen(_name, callback) { queueMicrotask(callback); },
-    }) },
+    './native-platform.mjs': { async acquireNativeMutex(dir) {
+      assert.equal(dir, ledgerDir);
+      state.acquisitions++;
+      if (state.acquireGate) await state.acquireGate;
+      if (state.busy) return null;
+      return () => {
+        state.releases++;
+        state.releasedWithClients = state.clients.some(client => client.connected);
+      };
+    } },
     'node:crypto': { createHash, randomBytes },
     'node:path': { dirname: path.dirname, join: path.join },
     'node:url': { fileURLToPath },
@@ -106,6 +320,7 @@ async function hostFixture(t, options = {}) {
     },
     './native-cdp.mjs': {
       async discoverTargets() {
+        state.discoveries++;
         if (state.discoveryFailure) throw new Error('discovery failed');
         return state.targets;
       },
@@ -162,6 +377,7 @@ async function hostFixture(t, options = {}) {
   t.after(async () => {
     await integration.stop();
     assert.equal(state.intervals.size, 0);
+    assert.ok(!state.releasedWithClients, 'Ownership must outlive all CDP clients');
     assert.ok(state.clients.every(client => !client.connected), 'Every acquired client must be closed');
   });
   await flush();
@@ -171,6 +387,38 @@ async function hostFixture(t, options = {}) {
     get status() { return state.statuses.at(-1); },
   };
 }
+
+test('a waiting host retries without polling CDP or overwriting the owner status', async t => {
+  const f = await hostFixture(t, { busy: true });
+  await f.tick();
+  assert.equal(f.state.acquisitions, 2);
+  assert.equal(f.state.discoveries, 0);
+  assert.equal(f.state.statuses.length, 0);
+  assert.equal(f.integration.connected, false);
+  f.state.busy = false;
+  await f.tick();
+  assert.equal(f.integration.connected, true);
+  await f.tick();
+  assert.equal(f.state.acquisitions, 3);
+  assert.equal(f.state.statuses.length, 1);
+  await f.integration.stop();
+  assert.equal(f.state.releases, 1);
+});
+
+test('a late acquisition releases once without attaching or publishing after stop', async t => {
+  let finish;
+  const acquireGate = new Promise(resolve => { finish = resolve; });
+  const f = await hostFixture(t, { acquireGate });
+  await f.tick();
+  const stopped = f.integration.stop();
+  assert.equal(f.integration.stop(), stopped);
+  finish();
+  await stopped;
+  assert.equal(f.state.acquisitions, 1);
+  assert.equal(f.state.releases, 1);
+  assert.equal(f.state.discoveries, 0);
+  assert.equal(f.state.statuses.length, 0);
+});
 
 test('HTTP startup waits for the desktop toolbar and reattaches after a local port change', async t => {
   const page = { ...target('a'), url: 'http://127.0.0.1:1234/c/test' };
@@ -182,6 +430,7 @@ test('HTTP startup waits for the desktop toolbar and reattaches after a local po
   f.state.toolbar = true;
   f.state.pageOrigin = 'http://127.0.0.1:5678';
   await f.tick();
+  assert.equal(f.integration.connected, false);
   assert.equal(f.state.reportCalls, 0);
   assert.ok(f.state.clients.every(c => c.closes === 1 && !c.calls.some(call => call.method)));
   f.state.pageOrigin = new URL(page.url).origin;
@@ -340,8 +589,11 @@ test('stop waits for an in-flight attach and releases its client and installed s
   const f = await hostFixture(t, { evaluateGate });
   t.after(release);
   const stopped = f.integration.stop();
+  assert.equal(f.integration.stop(), stopped);
+  assert.equal(f.state.releases, 0);
   release();
   await stopped;
+  assert.equal(f.state.releases, 1);
   assert.equal(f.state.clients[0].closes, 1);
   assert.ok(f.state.clients[0].calls.some(call => call.method === 'Page.removeScriptToEvaluateOnNewDocument'));
   assert.equal(f.status.state, 'stopped');
@@ -392,7 +644,8 @@ async function cdpFixture(t, mode = 'open') {
     handlers = new Map();
     sent = [];
     closes = 0;
-    constructor() {
+    constructor(url) {
+      this.url = url;
       sockets.push(this);
       queueMicrotask(() => {
         if (mode === 'silent') return;
@@ -411,7 +664,10 @@ async function cdpFixture(t, mode = 'open') {
     reply(result, error) { this.emit('message', { data: JSON.stringify({ id: this.sent.at(-1).id, result, error }) }); }
   }
   const api = await load('native-cdp', {
-    'node:fs/promises': { readFile: () => assert.fail('Unexpected discovery read') },
+    'node:fs/promises': {
+      stat: () => assert.fail('Unexpected discovery stat'),
+      readFile: () => assert.fail('Unexpected discovery read'),
+    },
     'node:path': { join: path.join }, 'node:os': { homedir: () => '/virtual' },
   }, {
     WebSocket: Socket,
@@ -442,10 +698,12 @@ for (const mode of ['error', 'close', 'silent']) {
 
 test('CDP rejects non-loopback destinations before opening a socket', async t => {
   const f = await cdpFixture(t);
-  for (const url of ['ws://example.com/x', 'wss://localhost/x', 'http://localhost/x']) {
+  for (const url of ['ws://example.com/x', 'wss://localhost/x', 'http://localhost/x', 'ws://name:pw@localhost/x']) {
     await assert.rejects(f.api.connectCdp(url), /Only loopback/);
   }
   assert.equal(f.sockets.length, 0);
+  await f.connect();
+  assert.equal(f.sockets[0].url, 'ws://127.0.0.1:1234/devtools/page/fixture');
 });
 
 test('malformed messages and throwing event subscribers cannot break pending CDP responses', async t => {

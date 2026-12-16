@@ -1,9 +1,9 @@
 import { readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverTargets, connectCdp } from './native-cdp.mjs';
+import { acquireNativeMutex } from './native-platform.mjs';
 import { buildQuotaReport, setAccountMeta, defaultLedgerDataDir } from './engine.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -26,8 +26,8 @@ export function nativeTool(method, args, ledgerDir, resetMonitor = null) {
 
 export function startNativeIntegration({ ledgerDir=defaultLedgerDataDir(), temporary=false, resetMonitor=null }={}) {
   const connections=new Map();
-  const mutexPath=`\\\\.\\pipe\\agy-quota-split-${createHash('sha256').update(ledgerDir.toLowerCase()).digest('hex').slice(0,16)}`;
-  let mutex=null, owner=false, inFlight=null, stopped=false, everConnected=false, lastSeen=Date.now(), lastStatus='';
+  let acquiring=null, releaseMutex=null, stopping=null, inFlight=null;
+  let everConnected=false, lastSeen=Date.now(), lastStatus='', lastMutexError='';
   function status(state, message='') {
     const stamp=JSON.stringify({state,message,connections:connections.size});
     if(stamp===lastStatus)return;lastStatus=stamp;
@@ -98,7 +98,7 @@ export function startNativeIntegration({ ledgerDir=defaultLedgerDataDir(), tempo
     }
   }
   function poll() {
-    if(inFlight || stopped || !owner)return inFlight || Promise.resolve();
+    if(inFlight || stopping || !releaseMutex)return inFlight || Promise.resolve();
     inFlight=runPoll().finally(()=>{inFlight=null;});
     return inFlight;
   }
@@ -106,10 +106,10 @@ export function startNativeIntegration({ ledgerDir=defaultLedgerDataDir(), tempo
     const errors=[];
     try {
       const targets=await discoverTargets();const ids=new Set(targets.map(t=>t.id));
-      if(stopped)return;
+      if(stopping)return;
       for(const [id,entry] of connections)if(!ids.has(id)||!entry.client.connected){entry.client.close();connections.delete(id);}
       for(const target of targets){
-        if(stopped)break;
+        if(stopping)break;
         try {
           const previous=connections.get(target.id);
           const originChanged=previous && previous.origin!==new URL(target.url).origin;
@@ -147,22 +147,38 @@ export function startNativeIntegration({ ledgerDir=defaultLedgerDataDir(), tempo
     if(temporary && everConnected && Date.now()-lastSeen>60000)setImmediate(()=>void stop().finally(()=>process.exit(0)));
   }
   function acquire() {
-    if(stopped||owner||mutex)return;
-    mutex=createServer(socket=>socket.end());
-    mutex.once('error',error=>{mutex=null;if(error.code!=='EADDRINUSE')console.error('[quota native]',error.message);});
-    mutex.listen(mutexPath,()=>{if(stopped){mutex.close();return;}owner=true;void poll();});
-    mutex.unref();
+    if(stopping || releaseMutex || acquiring)return;
+    acquiring=acquireNativeMutex(ledgerDir).then(release=>{
+      lastMutexError='';
+      if(stopping)return release?.();
+      releaseMutex=release;
+      if(releaseMutex)void poll();
+    }).catch(error=>{
+      if(lastMutexError!==error.message)console.error('[quota native]',error.message);
+      lastMutexError=error.message;
+    }).finally(()=>{acquiring=null;});
   }
-  const timer=setInterval(()=>{if(owner)void poll();else acquire();},4000);
+  const timer=setInterval(()=>{if(releaseMutex)void poll();else acquire();},4000);
   if(!temporary)timer.unref();
   acquire();
-  async function stop() {
-    if(stopped)return;stopped=true;clearInterval(timer);
-    await inFlight;
-    await Promise.allSettled([...connections.values()].map(async entry=>{
-      try {if(entry.scriptId)await entry.client.send('Page.removeScriptToEvaluateOnNewDocument',{identifier:entry.scriptId});await entry.client.evaluate('window.__quotaSplitNative?.dispose()');await entry.client.send('Runtime.removeBinding',{name:'__quotaSplitRequest'});}finally{entry.client.close();}
-    }));
-    connections.clear();if(owner){status('stopped');mutex?.close();owner=false;}
+  function stop() {
+    return stopping ??= shutdown();
+  }
+  async function shutdown() {
+    clearInterval(timer);
+    await acquiring;
+    if(!releaseMutex)return;
+    try {
+      await inFlight;
+      await Promise.allSettled([...connections.values()].map(async entry=>{
+        try {if(entry.scriptId)await entry.client.send('Page.removeScriptToEvaluateOnNewDocument',{identifier:entry.scriptId});await entry.client.evaluate('window.__quotaSplitNative?.dispose()');await entry.client.send('Runtime.removeBinding',{name:'__quotaSplitRequest'});}finally{entry.client.close();}
+      }));
+    } finally {
+      connections.clear();
+      status('stopped');
+      await releaseMutex();
+      releaseMutex=null;
+    }
   }
   return {stop,get connected(){return [...connections.values()].some(entry=>entry.client.connected);}};
 }

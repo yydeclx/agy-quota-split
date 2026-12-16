@@ -1,6 +1,6 @@
 # Third-party notices
 
-This inventory accompanies Agy Quota Split 1.5.0. Each component retains its own license.
+This inventory accompanies Agy Quota Split 1.6.0. Each component retains its own license.
 
 ## Scope and provenance
 

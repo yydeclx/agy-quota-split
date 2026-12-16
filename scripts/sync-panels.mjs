@@ -2,15 +2,13 @@
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connectCdp } from '../src/native-cdp.mjs';
+import { connectCdp, listDebugTargets } from '../src/native-cdp.mjs';
 
 const root=join(dirname(fileURLToPath(import.meta.url)),'..');
 const html=readFileSync(join(root,'dist','app.html'),'utf8');
 const revision=html.match(/name="quota-panel-revision" content="([^"]+)"/)?.[1];
 if(!revision)throw new Error('Build the shared panel first');
-const port=Number(readFileSync(join(process.env.APPDATA,'Antigravity','DevToolsActivePort'),'utf8').split(/\r?\n/)[0]);
-if(!Number.isInteger(port)||port<1||port>65535)throw new Error('Invalid local debug port');
-const targets=await(await fetch(`http://127.0.0.1:${port}/json/list`,{signal:AbortSignal.timeout(3000)})).json();
+const targets=await listDebugTargets();
 let updated=0;
 for(const target of targets.filter(t=>t.type==='iframe')) {
   const client=await connectCdp(target.webSocketDebuggerUrl);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0 — 2026-12-16
+
+- Add an Apple Silicon ZIP with a prebuilt dashboard, native runtime discovery, a local installer and a read-only monitor check.
+- Discover the Antigravity profile on macOS and support PowerTools port-file overrides. Use a single overlay owner across MCP processes, with automatic takeover after exit.
+- Preserve existing settings and account history on upgrade. Keep the Windows launcher and the three usage categories.
+- Reconcile delayed weekly charges against matching five-hour records without double-counting verified idle or concurrent consumption.
+- Add native ARM64 release checks for install, upgrade, disconnected and connected overlays, background updates and MCP restart.
+
 ## 1.5.0 — 2026-12-16
 
 - Show three consistent estimates in the overview, both quota windows, history and text summaries. Separate local use from concurrent and idle usage by others.

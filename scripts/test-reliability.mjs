@@ -140,7 +140,7 @@ test('failed atomic replacement cleans temporary file',t=>{
 
 test('MCP invalid save is an error, never success',async t=>{
   const f=fixture(t);
-  const c=spawn(process.execPath,['src/server.mjs','--data-dir',f.ledgerDir],{env:{...process.env,QUOTA_SPLIT_NATIVE:'0'},windowsHide:true,stdio:['pipe','pipe','pipe']});
+  const c=spawn(process.execPath,['src/server.mjs','--data-dir',f.ledgerDir],{env:{...process.env,HOME:f.root,USERPROFILE:f.root,QUOTA_SPLIT_NATIVE:'0',QUOTA_SPLIT_RESET_MONITOR:'0'},windowsHide:true,stdio:['pipe','pipe','pipe']});
   let output='';c.stdout.on('data',x=>output+=x);c.stderr.resume();
   c.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'set_account_meta',arguments:{email:'  '}}})+'\n');
   await once(c,'exit');const response=JSON.parse(output.trim());assert.equal(response.error.code,-32602);assert.equal(response.result,undefined);
