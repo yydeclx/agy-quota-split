@@ -434,6 +434,257 @@ test('only corroborated 5h usage can settle a cost across a long weekly gap', t 
   conserved(weekly);
 });
 
+test('a default 5h conversion alone cannot justify moving a weekly charge across a long gap', t => {
+  const f = recentFixture();
+  // The weekly price is stable but only one normal checkpoint overlaps.
+  f.short.splice(0, 7);
+  f.add('Gemini 4 Neon', 3, 12);
+  f.short.at(-1).fraction = 1 - 27 / 600;
+  f.add('Gemini 4 Carbon', 4, 3);
+  f.weekly.at(-1).atMs += 40 * MINUTE;
+  f.short.at(-1).atMs = f.weekly.at(-1).atMs;
+  f.events.at(-1).timestampMs = f.weekly.at(-1).atMs;
+  const { weekly } = f.read(t);
+  assert.equal(weekly.calibratedPoolUsd.stable, true);
+  near(weekly.selfFraction, 30 / 2400);
+  near(weekly.concurrentSplitOther, 9 / 2400);
+  conserved(weekly);
+});
+
+test('a zero weekly debit can settle against a matching pair of final 5h readings', t => {
+  for (const delayed of [false, true]) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, delayed ? 0 : 15);
+    f.short.at(-1).fraction = 1 - 27 / 600;
+    f.add('Gemini 4 Carbon', 4, delayed ? 15 : 0);
+    f.weekly.at(-1).atMs += 40 * MINUTE;
+    f.short.at(-1).atMs = f.weekly.at(-1).atMs;
+    f.events.at(-1).timestampMs = f.weekly.at(-1).atMs;
+    const { weekly } = f.read(t);
+    near(weekly.selfFraction, 39 / 2400);
+    near(weekly.otherFraction, 0);
+    near(weekly.unknownFraction, 0);
+    conserved(weekly);
+  }
+});
+
+test('5h concurrent charges are protected during nearby, continuous and long-range matching', t => {
+  for (const minutes of [3, 12, 43]) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, 12);
+    f.add('Gemini 4 Carbon', 4, 3);
+    f.short.at(-1).fraction = 1 - 48 / 600;
+    f.weekly.at(-1).atMs += (minutes - 3) * MINUTE;
+    f.short.at(-1).atMs = f.weekly.at(-1).atMs;
+    f.events.at(-1).timestampMs = f.weekly.at(-1).atMs;
+    const { weekly } = f.read(t);
+    near(weekly.selfFraction, 30 / 2400);
+    near(weekly.concurrentSplitOther, 9 / 2400);
+    near(weekly.idleOtherFraction, 0);
+    conserved(weekly);
+  }
+});
+
+test('weekly compaction preserves verified idle and concurrent usage, even during idle grace', t => {
+  for (const [other, skew] of [[0, 0], [9, 0], [0, 1], [9, 1]]) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, 3 + other);
+    f.add(null, 0, 6);
+    f.add('Gemini 4 Carbon', 4, 3);
+    f.weekly.splice(-3, 2);
+    f.short.at(-1).atMs += skew;
+    for (const elapsed of [89_999, 90_000]) {
+      const { weekly } = report(t, [sample('weekly', RECENT + WEEK, f.weekly),
+        sample('5h', RECENT + FIVE_HOURS, f.short)], f.weekly.at(-1).atMs + elapsed, f.events);
+      near(weekly.idleOtherFraction, 6 / 2400);
+      near(weekly.selfFraction, 30 / 2400);
+      near(weekly.concurrentSplitOther, other / 2400);
+      conserved(weekly);
+    }
+  }
+});
+
+test('a compacted weekly reading can settle later without relabeling its idle use as concurrent', t => {
+  for (const [later, idle, concurrent] of [[3, 4, 0], [4, 5, 0], [6, 6, 1], [8, 6, 3]]) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, 4);
+    f.add(null, 0, 6);
+    f.add('Gemini 4 Carbon', 4, 9);
+    f.short.at(-1).fraction = 1 - 46 / 600;
+    f.add('Gemini 4 Neon', 3, later);
+    f.short.at(-1).fraction = 1 - 49 / 600;
+    for (const series of [f.weekly, f.short]) series.at(-1).atMs += 40 * MINUTE;
+    f.events.at(-1).timestampMs = f.weekly.at(-1).atMs;
+    f.weekly.splice(-4, 2);
+    const { weekly } = f.read(t);
+    near(weekly.selfFraction, 42 / 2400);
+    near(weekly.idleOtherFraction, idle / 2400);
+    near(weekly.concurrentSplitOther, concurrent / 2400);
+    conserved(weekly);
+  }
+});
+
+test('unpaid confirmed requests take priority over refining the split between other users', t => {
+  const f = recentFixture();
+  f.add('Gemini 4 Neon', 3, 4);
+  f.add(null, 0, 6);
+  f.add('Gemini 4 Carbon', 4, 9);
+  f.short.at(-1).fraction = 1 - 46 / 600;
+  f.add('Gemini 4 Neon', 3, 6);
+  f.short.at(-1).fraction = 1 - 49 / 600;
+  f.add('Gemini 4 Neon', 3, 0);
+  f.short.at(-1).fraction = 1 - 52 / 600;
+  for (const points of [f.weekly, f.short]) {
+    points.at(-2).atMs += 40 * MINUTE;
+    points.at(-1).atMs += 80 * MINUTE;
+  }
+  for (const n of [-1, -2]) f.events.at(n).timestampMs = f.weekly.at(n).atMs;
+  f.weekly.splice(-5, 2);
+  const { weekly } = f.read(t);
+  near(weekly.selfFraction, 45 / 2400);
+  near(weekly.idleOtherFraction, 4 / 2400);
+  near(weekly.concurrentSplitOther, 0);
+  conserved(weekly);
+});
+
+test('a compacted checkpoint uses only 5h-confirmed completions in range, once', t => {
+  for (const mode of ['verified', 'too late', 'unconfirmed', 'missing donor']) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, 12);
+    f.short.at(-1).fraction = 1 - 27 / 600;
+    const donor = f.weekly.at(-1);
+    if (mode === 'missing donor') f.short.pop();
+    const early = donor.atMs + FIVE_HOURS + (mode === 'too late' ? 1 : -1);
+    const end = donor.atMs + FIVE_HOURS + 20 * MINUTE;
+    f.events.push(eventAt('early', 'Gemini 4 Neon', early), eventAt('late', 'Gemini 4 Carbon', end));
+    f.weekly.push({ ...donor, atMs: end, fraction: donor.fraction - 1 / 2400,
+      observedRequests: 11, observedTokens: 11_000_000, observedCost: 34 });
+    const start = early - MINUTE;
+    const next = [
+      point(start, 1, 0, 0),
+      { ...point(early, 1 - 3 / 600, 1, 3), observedTokens: 1_000_000 },
+      { ...point(end, 1 - 15 / 600, 2, 7), observedTokens: 2_000_000 }
+    ];
+    if (mode === 'unconfirmed') next[1].observedTokens = 0;
+    const { weekly } = report(t, [sample('weekly', RECENT + WEEK, f.weekly),
+      sample('5h', RECENT + FIVE_HOURS, f.short), sample('5h', start + FIVE_HOURS, next)],
+      end + 2 * MINUTE, f.events);
+    const moved = mode === 'verified' ? 3 : 0;
+    near(weekly.selfFraction, (28 + moved) / 2400);
+    near(weekly.concurrentSplitOther, (9 - moved) / 2400);
+    near(weekly.idleOtherFraction, 0);
+    assert.equal(weekly.trackedSelfRequests, 11);
+    near(weekly.recentSegments[0].deltaFraction, (1 + moved) / 2400);
+    conserved(weekly);
+  }
+});
+
+test('disjoint confirmed requests at opposite ends of a long checkpoint have separate budgets', t => {
+  const f = recentFixture();
+  f.add('Gemini 4 Neon', 3, 6);
+  f.short.at(-1).fraction = 1 - 27 / 600;
+  const early = f.weekly.at(-1).atMs + 20 * MINUTE;
+  const late = early + 11 * 60 * MINUTE;
+  f.events.push(eventAt('early', 'Gemini 4 Neon', early), eventAt('late', 'Gemini 4 Neon', late),
+    eventAt('following', 'Gemini 4 Neon', late + 20 * MINUTE));
+  const checkpoint = (at, funds, count) => ({
+    ...point(at, 1 - funds / 2400, count, count * 3), observedTokens: count * 1_000_000
+  });
+  f.weekly.push(checkpoint(late, 30, 11), checkpoint(late + 20 * MINUTE, 36, 12));
+  f.short.push(checkpoint(early, 30 * 4, 10));
+  const other = [checkpoint(late - MINUTE, 0, 0), checkpoint(late, 3 * 4, 1),
+    checkpoint(late + 20 * MINUTE, 6 * 4, 2)];
+  const { weekly } = report(t, [sample('weekly', RECENT + WEEK, f.weekly),
+    sample('5h', RECENT + FIVE_HOURS, f.short), sample('5h', late - MINUTE + FIVE_HOURS, other)],
+    late + 22 * MINUTE, f.events);
+  near(weekly.selfFraction, 36 / 2400);
+  near(weekly.concurrentSplitOther, 0);
+  assert.equal(weekly.trackedSelfRequests, 12);
+  conserved(weekly);
+});
+
+test('a 5h receipt spanning two weekly steps proves only the cost inside each step', t => {
+  for (const paid of [3, 12, 15]) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, 15);
+    f.short.at(-1).fraction = 1 - 27 / 600;
+    f.add('Gemini 4 Neon', 3, 3);
+    f.add('Gemini 4 Carbon', 4, 0);
+    f.short.splice(-2, 1);
+    f.short.at(-1).fraction = 1 - (27 + paid) / 600;
+    f.weekly.at(-1).atMs += 45 * MINUTE;
+    f.short.at(-1).atMs = f.weekly.at(-1).atMs;
+    f.events.at(-1).timestampMs = f.weekly.at(-1).atMs;
+    const { weekly } = f.read(t);
+    // The first request can account for up to three units of the receipt.
+    near(weekly.selfFraction, (30 + paid - 3) / 2400);
+    near(weekly.concurrentSplitOther, (15 - paid) / 2400);
+    conserved(weekly);
+  }
+});
+
+test('a donor overlapping a longer 5h receipt must leave the entire overlapping charge covered', t => {
+  for (const [weeklyDebit, delay] of [[8, 3], [8, 10], [8, 12], [8, 53], [12, 10], [12, 53], [24, 53]]) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, 3);
+    f.add('Gemini 4 Neon', 3, weeklyDebit);
+    f.short.splice(-2, 1);
+    f.short.at(-1).fraction = 1 - 33 / 600; // one joint reading for both Neon requests plus 3 concurrent
+    f.add('Gemini 4 Carbon', 4, 0);
+    f.short.at(-1).fraction = 1 - 45 / 600;
+    f.weekly.at(-1).atMs += (delay - 3) * MINUTE;
+    f.short.at(-1).atMs = f.weekly.at(-1).atMs;
+    f.events.at(-1).timestampMs = f.weekly.at(-1).atMs;
+    const { weekly } = f.read(t);
+    const moved = Math.min(12, Math.max(0, weeklyDebit - 9));
+    near(weekly.selfFraction, (30 + moved) / 2400);
+    near(weekly.concurrentSplitOther, (weeklyDebit - 3 - moved) / 2400);
+    conserved(weekly);
+  }
+});
+
+test('idle grace keeps corroborated idle charges pending without lending them to a local request', t => {
+  const f = recentFixture();
+  f.add('Gemini 4 Neon', 3, 0);
+  f.short.at(-1).fraction = 1 - 27 / 600;
+  f.add(null, 0, 9);
+  f.short.at(-1).fraction = 1 - 36 / 600;
+  f.add('Gemini 4 Neon', 3, 3);
+  f.short.at(-1).fraction = 1 - 39 / 600;
+  f.weekly.pop();
+  for (const elapsed of [89_999, 90_000]) {
+    const { weekly } = report(t, [sample('weekly', RECENT + WEEK, f.weekly),
+      sample('5h', RECENT + FIVE_HOURS, f.short)], f.weekly.at(-1).atMs + elapsed, f.events);
+    near(weekly.selfFraction, 24 / 2400);
+    near(weekly.unknownFraction, elapsed < 90_000 ? 9 / 2400 : 0);
+    near(weekly.idleOtherFraction, elapsed < 90_000 ? 0 : 9 / 2400);
+    conserved(weekly);
+  }
+});
+
+test('a late weekly charge can use only a proven surplus at the first idle checkpoint', t => {
+  for (const [delay, idle, moved] of [[3, 9, 0], [21, 6, 3], [21, 8, 1], [31, 6, 0]]) {
+    const f = recentFixture();
+    f.add('Gemini 4 Neon', 3, 0);
+    f.short.at(-1).fraction = 1 - 27 / 600;
+    const requestTime = f.weekly.at(-1).atMs;
+    f.add(null, 0, 9);
+    f.short.at(-1).fraction = 1 - (27 + idle) / 600;
+    f.add('Gemini 4 Neon', 3, 3);
+    f.short.at(-1).fraction = 1 - (30 + idle) / 600;
+    for (const points of [f.weekly, f.short]) {
+      points.at(-2).atMs = requestTime + delay * MINUTE;
+      points.at(-1).atMs = requestTime + (delay + 3) * MINUTE;
+    }
+    f.events.at(-1).timestampMs = f.weekly.at(-1).atMs;
+    const { weekly } = f.read(t);
+    near(weekly.selfFraction, (27 + moved) / 2400);
+    near(weekly.idleOtherFraction, (9 - moved) / 2400);
+    near(weekly.concurrentSplitOther, 0);
+    conserved(weekly);
+  }
+});
+
 test('a next-day 5h reading cannot absorb yesterday’s concurrent debit', t => {
   const f = recentFixture();
   f.add('Gemini 4 Neon', 3, 243);
